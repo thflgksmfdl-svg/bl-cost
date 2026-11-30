@@ -2,6 +2,7 @@ import logging
 import time
 from django.core.management.base import BaseCommand
 from django.db import connection, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from ledger.domain import DataError, ReviewRequired, assemble, source_fingerprint, summarize
@@ -9,18 +10,38 @@ from ledger.jungpan import Jungpan
 from ledger.models import Audit, Batch, ReportSnapshot
 from ledger.reports import queue_reports, sync_reports
 from ledger.sheets import Sheets
+from ledger.manual_orders import check_owner, duplicate_order, merge_source, process_manual
 
 logger = logging.getLogger(__name__)
 
 
 def process(batch):
-    if batch.state == "fetching":
+    if batch.manual_lookup.get("state") == "fetching":
+        process_manual(batch)
+        queue_reports()
+    elif batch.state == "fetching":
+        manual_source = batch.source.get("manual_source") or {
+            "children": [c for c in batch.source.get("children", []) if c.get("manual_added")],
+            "products": [p for p in batch.source.get("products", []) if p["child_seq"] in
+                {c["seq"] for c in batch.source.get("children", []) if c.get("manual_added")}],
+        }
         def checkpoint(source, done, total):
             if done % 5 == 0 or done == total:
-                Batch.objects.filter(pk=batch.pk).update(source=source, progress=done, total=total, updated_at=timezone.now())
+                Batch.objects.filter(pk=batch.pk).update(source={**source, "manual_source": manual_source}, progress=done, total=total, updated_at=timezone.now())
         with Jungpan() as jp:
             source = jp.collect(batch.bl, checkpoint, cached=batch.source)
         orders = assemble(source)
+        for other in Batch.objects.exclude(pk=batch.pk).only("bl", "orders"):
+            for candidate in orders:
+                if duplicate_order([o for o in other.orders if o.get("manual_added")], candidate):
+                    raise DataError(f"주문 {candidate['jungpan_order']}은 BL {other.bl}에 수동 추가되어 있습니다. 중복 청구를 막기 위해 조회를 보류했습니다.")
+        for child in manual_source["children"]:
+            addition = {"children": [child], "products": [p for p in manual_source["products"] if p["child_seq"] == child["seq"]]}
+            candidate = assemble(addition)[0]
+            if not duplicate_order(orders, candidate):
+                check_owner(candidate, batch)
+                source = merge_source(source, addition)
+                orders.append(candidate)
         try:
             rules = Sheets().rules(f"{batch.bl[:4]}-{batch.bl[4:6]}")
             error = ""
@@ -75,14 +96,20 @@ class Command(BaseCommand):
                 time.sleep(2)
         Batch.objects.filter(state="fetching").update(state="queued")
         Batch.objects.filter(state="saving").update(state="approved")
+        for pending in Batch.objects.filter(manual_lookup__state="fetching"):
+            pending.manual_lookup["state"] = "queued"
+            pending.save(update_fields=["manual_lookup"])
         ReportSnapshot.objects.get_or_create(pk=1)
         ReportSnapshot.objects.filter(state="refreshing").update(state="queued")
         while True:
             with transaction.atomic():
-                batch = Batch.objects.select_for_update().filter(state__in=["queued", "approved"]).order_by("created_at").first()
+                batch = Batch.objects.select_for_update().filter(Q(state__in=["queued", "approved"]) | Q(manual_lookup__state="queued")).order_by("created_at").first()
                 if batch:
-                    batch.state = "fetching" if batch.state == "queued" else "saving"
-                    batch.save(update_fields=["state", "updated_at"])
+                    if batch.manual_lookup.get("state") == "queued":
+                        batch.manual_lookup["state"] = "fetching"
+                    else:
+                        batch.state = "fetching" if batch.state == "queued" else "saving"
+                    batch.save(update_fields=["state", "manual_lookup", "updated_at"])
             if batch:
                 try:
                     process(batch)
@@ -90,7 +117,9 @@ class Command(BaseCommand):
                     message = str(e) if isinstance(e, DataError) else "처리 중 오류가 발생했습니다. 원본과 진행 내역은 보존되어 있습니다."
                     logger.error("BL task failed: %s (%s)", batch.bl, type(e).__name__)
                     values = {"state": "error", "error": message, "updated_at": timezone.now()}
-                    if isinstance(e, ReviewRequired):
+                    if batch.manual_lookup.get("state") == "fetching":
+                        values = {"manual_lookup": {**batch.manual_lookup, "state": "error", "error": message}, "updated_at": timezone.now()}
+                    elif isinstance(e, ReviewRequired):
                         values.update(state="review", approved_by=None, approved_at=None, sheet_plan={})
                     Batch.objects.filter(pk=batch.pk).update(**values)
                     Audit.objects.create(batch=batch, action="처리 오류", detail={"error": message})

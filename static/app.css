@@ -95,6 +95,47 @@ dialog::backdrop { background:var(--color-backdrop); }
 .source-facts { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--space-lg); margin:var(--space-lg) 0 0; padding-top:var(--space-lg); border-top:1px solid var(--color-rule); }
 .source-facts dt { color:var(--color-muted); font-size:var(--text-sm); }
 .source-facts dd { margin:var(--space-xs) 0 0; font-size:var(--text-lg); font-weight:700; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.work-time-summary { margin:var(--space-lg) 0 0; padding-top:var(--space-md); border-top:1px solid var(--color-rule); }
+.work-time-summary>div { display:flex; justify-content:space-between; align-items:baseline; gap:var(--space-md); padding-block:var(--space-xs); font-size:var(--text-sm); }
+.work-time-summary dt { color:var(--color-ink-2); }
+.work-time-summary dd { margin:0; font-weight:700; font-variant-numeric:tabular-nums; white-space:nowrap; }
+.work-time-summary .work-time-total { margin-top:var(--space-xs); padding-top:var(--space-sm); border-top:1px solid var(--color-rule); }
+.work-time-total dt,.work-time-total dd { color:var(--color-accent-deep); font-weight:700; }
+.work-time-total dd { font-size:var(--text-lg); }
+#review-hours-detail { margin-top:var(--space-2xs); min-height:1.65em; }
+.cbm-entry { margin-bottom:var(--space-lg); padding-block:var(--space-md); border-block:1px solid var(--color-rule); }
+.cbm-entry .section-heading { align-items:center; margin-bottom:var(--space-md); }
+.cbm-entry h4 { margin:0; font-size:var(--text-md); }
+.free-cbm { font-size:var(--text-sm); color:var(--color-ink-2); }
+.free-cbm strong { color:var(--color-ink); margin-left:var(--space-xs); white-space:nowrap; }
+.cbm-entry label { font-size:var(--text-sm); }
+.cbm-entry .help { margin-top:var(--space-xs); }
+.cbm-summary { color:var(--color-accent-deep); font-weight:700; font-size:var(--text-sm); margin-top:var(--space-sm); }
+.other-charge { margin-top:var(--space-md); }
+.other-charge label { font-size:var(--text-sm); }
+.other-charge .help,#extra-amount-detail { margin-top:var(--space-xs); font-size:var(--text-xs); }
+#extra-amount-detail { min-height:1.65em; }
+#extra-amount { color:var(--color-accent-deep); background:var(--color-paper-2); }
+.batch-tools { display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap; gap:var(--space-md); }
+.manual-status { margin-bottom:var(--space-lg); padding:var(--space-md); background:var(--color-paper-2); color:var(--color-ink-2); border:1px solid var(--color-rule); border-radius:var(--radius-input); font-size:var(--text-sm); overflow-wrap:anywhere; }
+.manual-status[data-state=error] { color:var(--color-error); }
+.manual-status[data-state=queued],.manual-status[data-state=fetching] { cursor:progress; }
+.manual-added { margin-bottom:var(--space-xl); border-bottom:1px solid var(--color-rule); padding-bottom:var(--space-md); }
+.manual-added summary { min-height:44px; font-size:var(--text-sm); }
+.manual-order-row { display:flex; justify-content:space-between; flex-wrap:wrap; gap:var(--space-md); padding-block:var(--space-md); }
+.manual-order-row>div { min-width:0; }
+.manual-label { display:inline-block; color:var(--color-accent-deep); font-size:var(--text-xs); font-weight:700; margin-bottom:var(--space-2xs); }
+#manual-dialog { width:min(620px,calc(100% - 32px)); }
+#manual-form { display:flex; flex-direction:column; max-height:calc(100dvh - 48px); }
+.manual-body { padding:var(--space-lg); }
+.manual-body>p:first-child { margin-bottom:var(--space-lg); }
+.manual-body label { font-size:var(--text-sm); }
+#manual-number { margin-top:var(--space-xs); font-size:var(--text-lg); font-variant-numeric:tabular-nums; }
+.manual-guide { margin-top:var(--space-lg); padding-left:var(--space-md); color:var(--color-ink-2); font-size:var(--text-sm); }
+.manual-guide li { margin-bottom:var(--space-sm); }
+#manual-error { color:var(--color-error); margin-top:var(--space-md); }
+#manual-error:empty { display:none; }
+#manual-form .dialog-footer { flex-wrap:wrap; }
 .review-question { margin:var(--space-xs) 0 var(--space-lg); font-size:var(--text-sm); color:var(--color-muted); line-height:1.7; }
 .review-decisions { margin:0 0 var(--space-lg); padding-left:var(--space-lg); font-size:var(--text-sm); }
 .review-decisions li { margin-bottom:var(--space-sm); }

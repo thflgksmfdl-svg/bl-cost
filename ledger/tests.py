@@ -125,6 +125,30 @@ class DomainTests(SimpleTestCase):
         o["waive_total"] = True
         self.assertEqual(calculate(o, RULES)["total"], "0")
 
+    def test_review_hours_match_customer_message_without_changing_source_time(self):
+        for changes, free, base, total in [
+            ({}, "4", "3", "3.5"),
+            ({"extra_hours": "0"}, "4", "3", "3"),
+            ({"free_hours_override": "8"}, "8", "0", "0.5"),
+            ({"mode": "직접수령"}, "3", "4", "4.5"),
+            ({"waive_work": True}, "4", "0", "0.5"),
+            ({"waive_total": True}, "4", "3", "0"),
+        ]:
+            with self.subTest(changes=changes):
+                o = assemble(source())[0]
+                o["work"]["작업시간"] = "7"
+                o.update(extra_hours="0.5")
+                o.update(changes)
+                c = calculate(o, RULES)
+                self.assertEqual(c["actual_hours"], "7")
+                self.assertEqual(c["free_hours"], free)
+                self.assertEqual(c["base_charge_hours"], base)
+                self.assertEqual(c["extra_hours"], o["extra_hours"])
+                self.assertEqual(c["total_charge_hours"], total)
+                self.assertEqual(o["work"]["작업시간"], "7")
+                if not o["waive_total"]:
+                    self.assertIn(f"청구시간 {total}시간", invoice_message(o, RULES))
+
     def test_missing_configuration_never_becomes_zero_charge(self):
         self.assertFalse(calculate(assemble(source())[0], {})["ready"])
         for value in ("NaN", "Infinity", "-1", "99999999999999999999"):
@@ -337,6 +361,19 @@ class WorkflowTests(TestCase):
         self.assertIn("최종 청구금액(VAT 포함): 9,250원",data["invoices"][0]["message"])
         self.assertIn("별도 추가금액: 1,000원",data["invoices"][0]["message"])
 
+    def test_time_preview_exposes_source_and_live_billing_hours_without_saving(self):
+        self.batch.orders[0]["work"]["작업시간"] = "7"
+        self.batch.save()
+        detail = self.client.get(f"/api/batches/{self.batch.id}/").json()
+        self.assertEqual(detail["decisions"][0]["actual_hours"], "7")
+        r = self.post("preview", order_id="17974", changes={"extra_hours": "0.5"})
+        self.assertEqual(r.status_code, 200)
+        c = r.json()["calculation"]
+        self.assertEqual((c["actual_hours"], c["free_hours"], c["total_charge_hours"]), ("7", "4", "3.5"))
+        self.batch.refresh_from_db()
+        self.assertEqual(self.batch.orders[0]["extra_hours"], "0")
+        self.assertEqual(self.batch.orders[0]["work"]["작업시간"], "7")
+
     def test_duplicate_bl_returns_same_batch(self):
         r = self.client.post("/api/batches/", json.dumps({"bl": self.batch.bl}), content_type="application/json")
         self.assertEqual(r.status_code, 200)
@@ -458,6 +495,7 @@ class SheetSyncTests(SimpleTestCase):
         self.assertEqual(plan["targets"][BILL]["rows"],[4,6])
         self.assertEqual(plan["targets"][BILL]["added_rows"],[6])
         self.assertTrue(plan["before"])
+
         formulas=formula_rows(self.batch,plan)[BILL]
         self.assertIn("Y4",formulas[0][25]);self.assertIn("Y6",formulas[1][25])
         with patch.object(self.client,"marker",return_value=None),patch.object(self.client,"prepare",return_value=plan),patch.object(self.client,"call") as call,patch.object(self.client,"verify",return_value={"verified":True}):
@@ -468,6 +506,13 @@ class SheetSyncTests(SimpleTestCase):
         for u in updates:
             covered=range(u["start"]["columnIndex"],u["start"]["columnIndex"]+len(u["rows"][0]["values"]))
             self.assertFalse({26,27}.intersection(covered))
+
+    def test_manual_addition_already_on_a_foreign_sheet_bl_is_not_written(self):
+        self.order["manual_added"] = True
+        other = list(self.rows[4]); other[1] = "202611010001"
+        self.rows[5] = other
+        with self.assertRaisesMessage(DataError, "다른 BL"):
+            self.prepare()
 
     def test_legacy_single_tracking_matches_order_with_multiple_trackings(self):
         self.order["trackings"].append("another-tracking")

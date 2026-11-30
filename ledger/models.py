@@ -11,6 +11,7 @@ class Batch(models.Model):
     progress = models.PositiveIntegerField(default=0)
     total = models.PositiveIntegerField(default=0)
     source = models.JSONField(default=dict)
+    manual_lookup = models.JSONField(default=dict)
     orders = models.JSONField(default=list)
     rules = models.JSONField(default=dict)
     summary = models.JSONField(default=dict)

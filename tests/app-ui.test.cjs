@@ -89,3 +89,54 @@ test('box CBM retains all six decimal places and makes included fees explicit',(
   assert.match(r.run('volumeRule({ready:true,cbm_excess:"0.2",cbm_charge:"2200"})'),/초과 0.2 CBM.*2,200원.*VAT 포함.*자동 합산됨.*별도 추가금 입력 불필요/);
   assert.equal(r.run('volumeRule({ready:false,error:"호수 확인 필요"})'),'호수 확인 필요');
 });
+
+test('review shows source, free and total hours with the separately added hours',()=>{
+  const r=setup(saved());
+  r.run('state.order={actual_hours:"7"}');
+  r.run('previewHours({ready:true,actual_hours:"7",free_hours:"4",charge_hours:"3",base_charge_hours:"3",extra_hours:"0.5",total_charge_hours:"3.5"})');
+  assert.equal(r.element('#review-actual-hours').textContent,'7시간');
+  assert.equal(r.element('#review-free-hours').textContent,'4시간');
+  assert.equal(r.element('#review-charge-hours').textContent,'3.5시간');
+  assert.equal(r.element('#review-hours-detail').textContent,'무료시간 차감 후 3시간 + 추가 0.5시간');
+  r.run('previewHours({ready:true,actual_hours:"7",free_hours:"4",charge_hours:"3",base_charge_hours:"0",extra_hours:"0.5",total_charge_hours:"0.5"})');
+  assert.equal(r.element('#review-hours-detail').textContent,'작업비 면제 적용 0시간 + 추가 0.5시간');
+  r.run('previewHours({ready:true,actual_hours:"7",free_hours:"4",charge_hours:"3",base_charge_hours:"3",extra_hours:"0.5",total_charge_hours:"0"})');
+  assert.equal(r.element('#review-charge-hours').textContent,'0시간');
+  assert.equal(r.element('#review-hours-detail').textContent,'전체 청구 면제 적용');
+});
+
+test('pending or failed hour previews do not display an old charge or invent zero hours',()=>{
+  const r=setup(saved());r.run('state.order={actual_hours:"7"}');
+  r.run('previewHours({ready:false},true)');
+  assert.equal(r.element('#review-actual-hours').textContent,'7시간');
+  assert.equal(r.element('#review-charge-hours').textContent,'계산 중…');
+  assert.equal(r.element('#review-hours').attributes['aria-busy'],'true');
+  r.run('previewHours({ready:false})');
+  assert.equal(r.element('#review-free-hours').textContent,'계산 대기');
+  assert.equal(r.element('#review-charge-hours').textContent,'계산 대기');
+  assert.equal(r.element('#review-hours-detail').textContent,'');
+  assert.equal(r.element('#review-hours').attributes['aria-busy'],'false');
+  r.run('state.order={};previewHours({ready:false})');
+  assert.equal(r.element('#review-actual-hours').textContent,'계산 대기');
+});
+
+test('CBM and other fees share an automatic total while the base excludes CBM',()=>{
+  const r=setup(saved());
+  r.run('preview({ready:true,actual_hours:"7",free_hours:"4",charge_hours:"3",base_charge_hours:"3",extra_hours:"0",total_charge_hours:"3",work_box_charge:"49500",extra_time_charge:"0",cbm_excess:"2",cbm_charge:"22000",extra_amount:"3300",additional_amount:"25300",total:"74800",box_charge:"0"})');
+  assert.equal(r.element('#extra-amount').value,'25,300');
+  assert.equal(r.element('#extra-amount-detail').textContent,'CBM 22,000원 + 기타 3,300원');
+  assert.equal(r.element('#preview-base').textContent,'49,500원');
+  assert.equal(r.element('#preview-extra').textContent,'25,300원');
+  assert.equal(r.element('#preview-total').textContent,'74,800원');
+  assert.equal(r.element('#cbm-summary').textContent,'초과 2 CBM · 22,000원 (VAT 포함)');
+  r.run('preview({ready:false,error:"CBM을 입력해 주세요."})');
+  assert.equal(r.element('#extra-amount').value,'계산 대기');
+  assert.equal(r.element('#preview-total').textContent,'계산 대기');
+});
+
+test('manual lookups prevent edits while preserving already verified billing',()=>{
+  const r=setup({...saved(),manual_lookup:{state:'queued',number:'3390000000000000001'}});
+  assert.equal(r.run('manualPending()'),true);assert.equal(r.run('canEdit()'),false);assert.equal(r.run('canCopy()'),true);
+  r.run('state.batch.manual_lookup={state:"error",error:"다른 BL에서 정산 중"}');
+  assert.equal(r.run('manualPending()'),false);assert.equal(r.run('canEdit()'),true);
+});

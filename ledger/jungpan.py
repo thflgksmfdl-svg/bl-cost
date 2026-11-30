@@ -137,10 +137,38 @@ class Jungpan:
         if result.strip() != "1":
             raise DataError("중판 로그인에 실패했습니다. ID·PW·PWD2와 접속 제한을 확인해 주세요.")
 
-    def search(self, number):
-        return self.request("POST", LIST, data={"shOrdNo": number, "shPageSize": "100",
+    def search(self, number, shop=False):
+        return self.request("POST", LIST, data={"shOrdNo": "" if shop else number, "shPageSize": "100",
              "shBeginDay": "2000-01-01", "shEndDay": datetime.now(ZoneInfo("Asia/Seoul")).date().isoformat(),
-             "shSendType": "", "shStatusCd": "", "shChTrkNo": "", "shChOrdNo": ""})
+             "shSendType": "", "shStatusCd": "", "shChTrkNo": "", "shChOrdNo": number if shop else ""})
+
+    def collect_order(self, number):
+        self.login()
+        html = self.search(number, shop=len(number) != 12)
+        candidates = []
+        for row in soup(html).select("#orderTable tr"):
+            cells = row.find_all("td", recursive=False)
+            checkbox = row.select_one('input[name="chkORD_SEQ"]')
+            if not checkbox or len(cells) != 13:
+                continue
+            match = re.search(r"\b20\d{10}\b", cells[1].get_text(" ", strip=True))
+            if match and (len(number) != 12 or match[0] == number):
+                candidates.append({"seq": checkbox["value"], "number": match[0]})
+        if not candidates or len(candidates) > 20:
+            raise DataError("주문을 정확히 찾지 못했습니다. 중판 주문번호 12자리로 다시 조회해 주세요.")
+        found = []
+        for spec in candidates:
+            products = parse_products(self.request("POST", "/Admin/1688/Order_Pro_V_Data.asp", data={"ORD_SEQ": spec["seq"]}))
+            if len(number) != 12 and number not in {p["order"] for p in products}:
+                continue
+            if {p["child_seq"] for p in products} != {spec["seq"]}:
+                if len(number) == 12:
+                    raise DataError("묶음 BL은 수동 추가할 수 없습니다. 하위 중판 주문번호를 입력해 주세요.")
+                continue
+            found.append({"children": [parse_child(html, spec)], "products": products})
+        if len(found) != 1:
+            raise DataError("한 개의 주문서로 확정하지 못했습니다. 하위 중판 주문번호로 다시 조회해 주세요.")
+        return found[0]
 
     def collect(self, bl, checkpoint=lambda data, done, total: None, cached=None):
         self.login()

@@ -5,10 +5,12 @@
   <details class="lookup-history"><summary>이전에 조회한 BL</summary><div id="history-list" class="history-list"></div></details>
   <section id="workspace" class="workspace" aria-label="고객 청구 결과"><div id="empty" class="empty"><h2>BL을 입력하면 청구할 내역이 표시됩니다.</h2><p>무료 주문은 제외하고, 금액 결정이 필요한 항목만 따로 보여드립니다.</p></div>
   <div id="batch-content" hidden>
-    <div class="batch-heading"><div><p class="muted">조회한 묶음주문</p><h2 id="batch-bl"></h2><p id="source-time" class="help"></p></div><span id="state" class="badge" role="status"></span></div>
+    <div class="batch-heading"><div><p class="muted">조회한 묶음주문</p><h2 id="batch-bl"></h2><p id="source-time" class="help"></p></div><div class="batch-tools"><span id="state" class="badge" role="status"></span><button id="manual-add-button" class="quiet" type="button">＋ 수동 추가건 청구하기</button></div></div>
     <div id="notice" class="notice" role="status" hidden></div>
     <div id="progress-area" class="progress-area" hidden><label for="progress" id="progress-label">중판 조회 중</label><progress id="progress" max="1" value="0"></progress></div>
     <dl class="summary"><div><dt>확정된 청구 주문</dt><dd id="sum-invoices">0건</dd></div><div><dt>확정 청구금액 합계</dt><dd id="sum-amount">계산 중</dd></div><div><dt>추가 비용 결정</dt><dd id="sum-pending">0건</dd></div></dl>
+    <p id="manual-status" class="manual-status" role="status" hidden></p>
+    <details id="manual-added" class="manual-added" hidden><summary id="manual-added-heading">수동 추가한 주문</summary><div id="manual-added-list"></div></details>
     <section id="decision-section" class="billing-section decision-section" aria-labelledby="decision-heading" hidden><div class="section-heading"><h2 id="decision-heading">추가 비용 결정</h2><span id="decision-count" class="count-label"></span></div><p id="decision-help" class="muted"></p><div id="decisions"></div><details id="completed-section" class="completed-section" hidden><summary id="completed-heading">결정 완료 내역</summary><div id="completed-decisions"></div></details></section>
     <section class="billing-section invoice-section" aria-labelledby="invoice-heading"><div class="section-heading"><h2 id="invoice-heading">고객에게 청구할 내역</h2><span class="section-note">청구할 금액이 있는 주문만 표시</span></div><p id="invoice-help" class="help" aria-live="polite"></p><div id="invoices"></div></section>
     <section class="batch-actions" aria-labelledby="save-heading"><div class="save-copy"><h2 id="save-heading">공유시트 자동 반영</h2><p id="approval-help" class="help" aria-live="polite"></p><p id="sheet-receipt" class="sheet-receipt" hidden></p><p class="help">전체 조회 원본은 DB에, 확정된 청구는 공유시트에 보관합니다. 직원은 이 화면에서 청구를 진행하면 됩니다.</p><p id="save-error" class="save-error" role="alert" hidden></p></div><div class="sheet-actions"><button id="retry-button" class="quiet" type="button" hidden>저장 다시 시도</button><a id="sheet-record-link" class="button quiet" href="https://docs.google.com/spreadsheets/d/1t_NcYwbYVcP2JGUJnE2tle8vVuZnyhKMFBPHl_0XwHg/edit#gid=1907300321" target="_blank" rel="noopener noreferrer" hidden>저장된 행 확인 ↗</a><a class="sheet-customer-link" href="https://docs.google.com/spreadsheets/d/1t_NcYwbYVcP2JGUJnE2tle8vVuZnyhKMFBPHl_0XwHg/edit#gid=1504460464" target="_blank" rel="noopener noreferrer">고객 청구 시트 열기 ↗</a></div></section>
@@ -21,22 +23,40 @@
     <section class="review-context" aria-labelledby="review-memo-heading">
       <div class="memo-heading"><div><span class="source-label">중판 원문</span><h3 id="review-memo-heading">입고오류메시지</h3></div><div id="review-source-links" class="source-links"></div></div>
       <p id="review-memo" class="memo"></p>
+      <dl id="review-hours" class="work-time-summary" aria-live="polite" aria-atomic="true">
+        <div><dt>주문서 상 작업시간</dt><dd id="review-actual-hours"></dd></div>
+        <div><dt>해당 주문 기본 무료시간</dt><dd id="review-free-hours"></dd></div>
+        <div class="work-time-total"><dt>이번 청구할 작업시간</dt><dd id="review-charge-hours"></dd></div>
+      </dl>
+      <p id="review-hours-detail" class="help"></p>
       <div id="review-volume" hidden></div>
-      <dl class="source-facts"><div><dt>중판 주문금액</dt><dd id="review-amount"></dd></div><div><dt>기본 청구금액</dt><dd id="review-base"></dd></div></dl>
+      <dl class="source-facts"><div><dt>중판 주문금액</dt><dd id="review-amount"></dd></div><div><dt>기본 작업·박스비</dt><dd id="review-base"></dd></div></dl>
       <p id="review-included" class="help" hidden></p>
     </section>
     <section class="review-entry" aria-labelledby="review-entry-heading">
       <h3 id="review-entry-heading">추가 청구</h3><p id="review-question" class="review-question"></p>
       <ul id="review-decisions" class="review-decisions" hidden></ul>
-      <div class="form-grid corrections"><label id="customer-field" hidden>고객명<input name="customer" maxlength="200"></label><label id="mode-field" hidden>입고방식<select name="mode"><option value="">선택하세요</option><option value="직접수령">직접수령</option><option value="로켓그로스">로켓그로스</option></select></label><label id="opp-field" hidden>opp 실사용량<input name="opp" type="number" min="0" step="1"></label><label id="boxes-field" hidden>박스 실사용량<input name="boxes" type="number" min="0" step="1"></label><label id="cbm-field" hidden>적용 CBM (현장 확인 후 입력)<input name="cbm" type="number" min="0" step="any"></label><label id="free-hours-field" hidden>적용할 무료시간<input name="free_hours_override" type="number" min="0" step="0.1"></label></div>
-      <div class="form-grid charge-fields"><div><label for="extra-hours">추가 청구시간</label><div class="unit-input"><input id="extra-hours" name="extra_hours" type="number" min="0" step="0.1" value="0" aria-describedby="charge-input-help"><span aria-hidden="true">시간</span></div></div><div><label for="extra-amount">별도 추가금액 <span class="visually-hidden">(원)</span><span class="field-note">VAT 포함</span></label><div class="unit-input"><input id="extra-amount" name="extra_amount" type="number" min="0" step="1" value="0" aria-describedby="charge-input-help"><span aria-hidden="true">원</span></div></div></div>
+      <div class="form-grid corrections"><label id="customer-field" hidden>고객명<input name="customer" maxlength="200"></label><label id="mode-field" hidden>입고방식<select name="mode"><option value="">선택하세요</option><option value="직접수령">직접수령</option><option value="로켓그로스">로켓그로스</option></select></label><label id="opp-field" hidden>opp 실사용량<input name="opp" type="number" min="0" step="1"></label><label id="boxes-field" hidden>박스 실사용량<input name="boxes" type="number" min="0" step="1"></label><label id="free-hours-field" hidden>적용할 무료시간<input name="free_hours_override" type="number" min="0" step="0.1"></label></div>
+      <section class="cbm-entry" aria-labelledby="cbm-entry-heading">
+        <div class="section-heading"><h4 id="cbm-entry-heading">CBM 초과비용</h4><span class="free-cbm">기본 무료 <strong>3 CBM</strong></span></div>
+        <label id="cbm-field" for="order-cbm">주문건 전체 CBM <span class="field-note">직접 입력</span></label><div class="unit-input"><input id="order-cbm" name="cbm" type="number" min="0" max="1000000000" step="any" required aria-describedby="cbm-input-help cbm-summary"><span aria-hidden="true">CBM</span></div>
+        <p id="cbm-input-help" class="help">초과분이 아닌 전체 부피를 입력하세요. 3 CBM을 넘는 부분만 계산합니다.</p>
+        <p id="cbm-summary" class="cbm-summary" aria-live="polite"></p>
+      </section>
+      <div class="form-grid charge-fields"><div><label for="extra-hours">추가 청구시간</label><div class="unit-input"><input id="extra-hours" name="extra_hours" type="number" min="0" step="0.1" value="0" aria-describedby="charge-input-help"><span aria-hidden="true">시간</span></div></div><div><label for="extra-amount">별도 추가금액 <span class="field-note">VAT 포함 · 자동 합계</span></label><div class="unit-input"><input id="extra-amount" type="text" readonly aria-describedby="extra-amount-detail"><span aria-hidden="true">원</span></div><p id="extra-amount-detail" class="help"></p></div></div>
+      <div class="other-charge"><label for="other-amount">기타 추가금액 <span class="field-note">VAT 포함 · 직접 입력</span></label><div class="unit-input"><input id="other-amount" name="extra_amount" type="number" min="0" step="1" value="0" aria-describedby="other-amount-help"><span aria-hidden="true">원</span></div><p id="other-amount-help" class="help">CBM 비용을 제외한 OPP·기타 부자재 비용만 입력하세요.</p></div>
       <p id="charge-input-help" class="help">같은 비용을 시간과 금액에 중복 입력하지 마세요.</p>
       <label for="charge-reason" class="reason-label">청구 사유</label><textarea id="charge-reason" name="reason" rows="3" maxlength="1000" placeholder="추가 비용의 사유를 남겨 주세요."></textarea>
-      <dl class="price-preview" aria-live="polite"><div><dt>기본 청구</dt><dd id="preview-base"></dd></div><div><dt>추가시간 비용</dt><dd id="preview-time"></dd></div><div><dt>별도 추가금액</dt><dd id="preview-extra"></dd></div></dl>
+      <dl class="price-preview" aria-live="polite"><div><dt>기본 작업·박스비</dt><dd id="preview-base"></dd></div><div><dt>추가시간 비용</dt><dd id="preview-time"></dd></div><div><dt>별도 추가금액 <span class="field-note">CBM + 기타</span></dt><dd id="preview-extra"></dd></div></dl>
       <p id="review-error" class="help" role="alert"></p>
     </section>
   </div></div>
   <div class="dialog-footer"><div class="review-total" aria-live="polite"><div><span>최종 청구금액</span><small>VAT 포함 · 10원 미만 절사</small></div><strong id="preview-total"></strong></div><div class="review-footer-actions"><button id="review-decline" class="quiet" type="button">추가 없이 확정</button><button id="review-save" class="primary" type="submit">추가 청구 반영</button></div></div>
+</form></dialog>
+<dialog id="manual-dialog" aria-labelledby="manual-title"><form id="manual-form">
+  <div class="dialog-heading"><div><h2 id="manual-title">수동 추가건 청구하기</h2><p id="manual-batch" class="identifier"></p></div><button id="manual-close" class="quiet" type="button">닫기</button></div>
+  <div class="dialog-body manual-body"><p>이 BL에 묶이지 않은 주문을 중판에서 조회해 정산에 추가합니다.</p><label for="manual-number">조회할 주문번호</label><input id="manual-number" name="number" inputmode="numeric" pattern="(20[0-9]{10}|[0-9]{15,25})" maxlength="25" required placeholder="중판 주문번호 또는 1688 오더넘버" aria-describedby="manual-help"><p id="manual-help" class="help">중판 주문번호 12자리 또는 1688 오더넘버를 입력하세요.</p><ul class="manual-guide"><li>고객명·주문금액·작업시간·입고오류메시지를 가져옵니다.</li><li>1688 번호로 조회하면 같은 중판 주문서의 전체 작업을 함께 가져옵니다.</li><li>이미 정산 중인 주문은 중복으로 추가하지 않습니다.</li></ul><p id="manual-error" class="help" role="alert"></p></div>
+  <div class="dialog-footer"><p class="help">조회 후 기존 청구규칙으로 계산합니다.</p><button id="manual-submit" class="primary" type="submit">중판 조회 후 추가</button></div>
 </form></dialog>
 <aside id="lookup-toast" class="lookup-toast" role="status" aria-live="polite" aria-atomic="true" hidden>
   <img data-src="{{ app_root }}{% static 'bunny-working.svg' %}" width="80" height="88" alt="" aria-hidden="true">

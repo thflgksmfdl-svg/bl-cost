@@ -42,6 +42,8 @@ def review_issues(order, rules):
         issues.append({"kind": kind, "text": text, "action": action})
     if volume_issue(order):
         add("cbm", volume_issue(order), "원문과 실제 박스 규격·수량을 확인하고 박스 실사용량과 적용 CBM을 입력해 주세요.")
+    elif not order.get("cbm_override") and (re.search(r"cbm|루베|입방", memo, re.I) or decimal(order.get("cbm") or 0) > 3):
+        add("cbm", "주문건 전체 CBM을 직접 확인해 주세요", "전체 CBM을 입력하면 무료 3CBM 초과분만 VAT 포함 금액으로 계산합니다.")
     if order.get("opp"):
         add("opp", f"opp 봉투 {order['opp']}개 사용", "추가 청구할 시간 또는 금액을 정하세요. 추가하지 않으면 두 항목을 0으로 두세요.")
     if re.search(r"비용|청구|받아야|유료|추가\s*(?:금액|요금|작업비)", memo):
@@ -197,6 +199,7 @@ def assemble(source):
             mode = "로켓그로스" if "쿠팡로켓그로스" in ship else "직접수령" if "지정배송지" in ship else ""
             grouped[key] = {"id": key, "jungpan_order": child["number"], "shop_orders": [], "trackings": [],
                 "customer": child.get("recipient", ""), "member": child.get("member", ""), "mode": mode,
+                "manual_added": bool(child.get("manual_added")),
                 "amount": str(decimal(child["amount"])), "work": {}, "products": [], "memo": memo,
                 "admin_memo": child.get("admin_memo", ""),
                 "opp": pack["opp"], "boxes": pack["boxes"], "cbm": (pack["box_volume"] or {}).get("cbm", "0"),
@@ -252,10 +255,12 @@ def calculate(order, rules):
         actual = decimal(order["work"].get("작업시간", "0"))
         charge_hours = max(Decimal("0"), actual - free)
         extra_hours = decimal(order.get("extra_hours", "0"), maximum=Decimal("10000"))
+        base_charge_hours = Decimal("0") if order.get("waive_work") else charge_hours
+        total_charge_hours = Decimal("0") if order.get("waive_total") else base_charge_hours + extra_hours
         extra_amount = decimal(order.get("extra_amount", "0"))
         vat = decimal(rules["vat"], maximum=Decimal("1"))
         hourly = decimal(rules["hourly"])
-        work = Decimal("0") if order.get("waive_work") else charge_hours * hourly * (1 + vat)
+        work = base_charge_hours * hourly * (1 + vat)
         extra_time = extra_hours * hourly * (1 + vat)
         boxes = decimal(order.get("boxes") or 0)
         excess = max(Decimal("0"), boxes - decimal(rules["free_boxes"]))
@@ -278,6 +283,8 @@ def calculate(order, rules):
             cost += decimal(order["work"].get(name, "0")) * decimal(unit_costs[key]) * (rate if cny else 1)
         cost += decimal(order.get("cbm", "0")) * decimal(unit_costs["cbm_cny"]) * rate
         return {"ready": True, "actual_hours": str(actual), "free_hours": str(free), "charge_hours": str(charge_hours),
+                "base_charge_hours": str(base_charge_hours), "extra_hours": str(extra_hours), "total_charge_hours": str(total_charge_hours),
+                "work_box_charge": str(work + box_charge), "additional_amount": str(cbm_charge + extra_amount),
                 "work_charge": str(work), "extra_time_charge": str(extra_time), "box_excess": str(excess),
                 "box_charge": str(box_charge), "cbm": str(cbm), "cbm_excess": str(cbm_excess), "cbm_charge": str(cbm_charge), "base": str(base),
                 "extra_amount": str(extra_amount), "total": str(total), "cost": str(cost.quantize(Decimal("1"), rounding=ROUND_HALF_UP)),
@@ -306,7 +313,7 @@ def invoice_message(order, rules):
     if not c["ready"] or not decimal(c["total"]):
         return ""
     q = lambda v: format(decimal(v).normalize(),"f")
-    charge_hours=(Decimal(0) if order.get("waive_work") else decimal(c["charge_hours"]))+decimal(order["extra_hours"])
+    charge_hours=decimal(c["total_charge_hours"])
     lines = ["안녕하세요.", "", f"주문번호 {', '.join(order['shop_orders'])} 추가 비용 안내드립니다.",
         f"- {order['mode']} / 총 작업시간 {q(c['actual_hours'])}시간 / 무료시간 {q(c['free_hours'])}시간 / 청구시간 {q(charge_hours)}시간"]
     if decimal(c["box_charge"]):

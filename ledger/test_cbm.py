@@ -93,7 +93,7 @@ class BoxVolumeTests(SimpleTestCase):
         ambiguous = sized_order("7호 박스 사용")
         corrected = edited_order(ambiguous, {"boxes": 26, "cbm": "3.12", "reason": "현장 확인"})
         self.assertTrue(calculate(corrected, RULES)["ready"])
-        self.assertFalse(edited_order(o, {"cbm": o["cbm"]}).get("cbm_override"))
+        self.assertTrue(edited_order(o, {"cbm": o["cbm"], "reason": "전체 부피 직접 확인"}).get("cbm_override"))
 
     def test_blank_or_zero_volume_cannot_confirm_boxes_as_volume_free(self):
         o = sized_order("7호 박스 사용")
@@ -105,11 +105,29 @@ class BoxVolumeTests(SimpleTestCase):
 
     def test_existing_sheet_columns_receive_the_same_cbm_charge_as_the_customer_message(self):
         o = sized_order("7호박스 26개 + 6호박스 1개 사용")
+        self.assertTrue(any(i["kind"] == "cbm" for i in review_issues(o, RULES)))
+        o = edited_order(o, {"cbm": "3.2", "reviewed": True, "reason": "현장 부피 확인"})
         b = SimpleNamespace(id="local-test", bl="202611240025", orders=[o], rules=RULES)
         row = build_rows(b)[BILL][0]
         self.assertEqual(row[19:22], [Decimal("3.2"), Decimal(".2"), Decimal("2200")])
         self.assertIn("2,200원", row[28])
         self.assertEqual(row[24], Decimal("32670"))
+
+    def test_manual_cbm_combines_with_other_fees_once_and_remains_in_the_cbm_sheet_column(self):
+        o = sized_order("원래 상자 사용 / 2CBM 초과")
+        self.assertIn("cbm", [i["kind"] for i in review_issues(o, RULES)])
+        self.assertEqual(summarize([o], RULES)["invoice_count"], 0)
+        for cbm, charge in [("2", "0"), ("3", "0"), ("5", "22000")]:
+            with self.subTest(cbm=cbm):
+                edited = edited_order(o, {"cbm": cbm, "extra_amount": "3300", "reviewed": True, "reason": "CBM 및 OPP"})
+                c = calculate(edited, RULES)
+                self.assertEqual(c["cbm_charge"], charge)
+                self.assertEqual(Decimal(c["additional_amount"]), Decimal(charge) + 3300)
+                self.assertEqual(Decimal(c["total"]), Decimal(charge) + 3300)
+                b = SimpleNamespace(id="test", bl="202611240025", orders=[edited], rules=RULES)
+                row = build_rows(b)[BILL][0]
+                self.assertEqual(row[21], Decimal(charge))
+                self.assertEqual(row[25], Decimal(charge) + 3300)
 
 
 class BoxVolumeApiTests(TestCase):
@@ -127,6 +145,7 @@ class BoxVolumeApiTests(TestCase):
     def test_volume_basis_is_exposed_and_preview_does_not_change_the_saved_order(self):
         detail = serialized(self.batch, True)
         self.assertIn("box_volume", detail["decisions"][0])
+        self.assertEqual(detail["decisions"][0]["actual_hours"], self.order["work"].get("작업시간", "0"))
         r = self.client.post(f"/api/batches/{self.batch.id}/preview/", json.dumps({"revision": 0,
             "order_id": self.order["id"], "changes": {"boxes": 26, "cbm": "3.12"}}), content_type="application/json")
         self.assertEqual(r.status_code, 200)

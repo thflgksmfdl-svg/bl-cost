@@ -16,6 +16,7 @@ from .models import Audit, Batch, ReportSnapshot
 from .reports import queue_reports
 from .sheets import Sheets
 from .jungpan import tracking_url
+from .manual_orders import order_number
 
 
 @never_cache
@@ -38,18 +39,20 @@ def payload(request):
 def serialized(batch, detail=False):
     data = {"id": str(batch.id), "bl": batch.bl, "state": batch.state, "progress": batch.progress,
             "total": batch.total, "summary": batch.summary, "revision": batch.revision, "error": batch.error,
-            "created_at": batch.created_at.isoformat(), "updated_at": batch.updated_at.isoformat()}
+        "created_at": batch.created_at.isoformat(), "updated_at": batch.updated_at.isoformat(), "manual_lookup": batch.manual_lookup}
     data["collected_at"] = batch.collected_at.isoformat() if batch.collected_at else None
     if batch.orders:
         data["summary"] = summarize(batch.orders, batch.rules)
     if detail:
-        decisions, completed, invoices = [], [], []
+        decisions, completed, invoices, manual_orders = [], [], [], []
         for order in batch.orders:
-            o = {k:v for k,v in order.items() if k in {"id","customer","jungpan_order","shop_orders","trackings","mode","amount","memo","opp","boxes","cbm","box_volume","cbm_override","extra_hours","extra_amount","reason","free_hours_override","reviewed"}}
+            o = {k:v for k,v in order.items() if k in {"id","customer","jungpan_order","shop_orders","trackings","mode","amount","memo","opp","boxes","cbm","box_volume","cbm_override","extra_hours","extra_amount","reason","free_hours_override","reviewed","manual_added"}}
             issues = review_issues(order, batch.rules)
             c=calculate(order,batch.rules)
-            o.update(review_issues=issues,calculation=c,
+            o.update(actual_hours=order["work"].get("작업시간", "0"), review_issues=issues,calculation=c,
                 source_links=[{"tracking":t,"url":tracking_url(t)} for t in order["trackings"] if str(t).strip()])
+            if order.get("manual_added"):
+                manual_orders.append(o)
             if issues and not order["reviewed"]:
                 decisions.append(o)
             if order["reviewed"]:
@@ -57,7 +60,7 @@ def serialized(batch, detail=False):
             if (not issues or order["reviewed"]) and c["ready"] and decimal(c["total"]) > 0:
                 o["message"]=invoice_message(order,batch.rules)
                 invoices.append(o)
-        data.update(decisions=decisions,completed_decisions=completed,invoices=invoices,sheet_result=batch.sheet_result,
+        data.update(decisions=decisions,completed_decisions=completed,invoices=invoices,manual_orders=manual_orders,sheet_result=batch.sheet_result,
                     rules={k:v for k,v in batch.rules.items() if k in ("month","version","free_boxes")},
                     audit=list(batch.audit_set.order_by("-created_at").values("action", "created_at", "actor__username")[:25]))
     return data
@@ -169,7 +172,7 @@ def edited_order(order, changes, require_reason=True):
                 raise DataError("입고방식을 선택해 주세요.")
             o[key] = value
         elif value is None or value == "":
-            if key == "cbm" and o.get("box_volume"):
+            if key == "cbm":
                 raise DataError("확인한 CBM을 입력해 주세요. 빈 값으로 확정할 수 없습니다.")
             o[key] = None if key in ("opp", "boxes", "manual_total", "free_hours_override") else "0"
         else:
@@ -177,12 +180,11 @@ def edited_order(order, changes, require_reason=True):
             if key in ("opp", "boxes") and n != n.to_integral_value():
                 raise DataError("포장재 수량은 정수로 입력해 주세요.")
             o[key] = int(n) if key in ("opp", "boxes") else str(n)
-    if o.get("box_volume"):
-        if o.get("boxes") != order.get("boxes"):
-            o["cbm_override"] = False
-        if "cbm" in changes:
-            o["cbm_override"] = bool(o.get("cbm_override") or volume_issue(o) or decimal(o["cbm"]) != decimal(order.get("cbm") or 0))
-    adjusted = (decimal(o["extra_hours"]) or decimal(o["extra_amount"]) or o["waive_work"] or o["waive_total"] or o.get("cbm_override")
+    if o.get("box_volume") and o.get("boxes") != order.get("boxes"):
+        o["cbm_override"] = False
+    if "cbm" in changes:
+        o["cbm_override"] = True
+    adjusted = (decimal(o["extra_hours"]) or decimal(o["extra_amount"]) or o["waive_work"] or o["waive_total"] or (o.get("cbm_override") and decimal(o.get("cbm") or 0))
                 or o["manual_total"] is not None or o["free_hours_override"] is not None)
     if require_reason and adjusted and not o["reason"]:
         raise DataError("추가 청구·면제·직접 입력의 사유를 적어 주세요.")
@@ -201,6 +203,18 @@ def batch_action(request, pk, action):
             batch = Batch.objects.select_for_update().get(pk=pk)
             if data.get("revision") != batch.revision:
                 return JsonResponse({"error": "다른 직원이 내용을 바꿨습니다. 최신 내용을 불러와 다시 확인해 주세요."}, status=409)
+            if batch.manual_lookup.get("state") in ("queued", "fetching"):
+                raise DataError("수동 주문 조회가 진행 중입니다. 완료 후 다시 시도해 주세요.")
+            if action == "manual_add":
+                if batch.state not in ("review", "saved") or not batch.orders or not batch.rules or batch.error:
+                    raise DataError("BL 조회와 시트 처리가 끝난 뒤 수동 주문을 추가해 주세요.")
+                number = order_number(data.get("number"))
+                if number == batch.bl or any(number == o["jungpan_order"] or number in o["shop_orders"] for o in batch.orders):
+                    raise DataError("현재 BL에 이미 포함된 주문입니다. 중복으로 추가하지 않았습니다.")
+                batch.manual_lookup = {"state": "queued", "number": number}
+                batch.save(update_fields=["manual_lookup", "updated_at"])
+                Audit.objects.create(batch=batch, actor=actor, action="수동 주문 조회 요청", detail={"number": number})
+                return JsonResponse(serialized(batch, True), status=202)
             if action == "preview":
                 if batch.state not in ("review", "saved"):
                     raise DataError("검토 중인 초안만 미리 계산할 수 있습니다.")
@@ -259,7 +273,11 @@ def batch_action(request, pk, action):
                 if batch.state not in ("review", "saved", "error") or not data.get("confirm_discard"):
                     raise DataError("기존 검토 내용을 초기화할지 확인해 주세요.")
                 Audit.objects.create(batch=batch, actor=actor, action="원본 다시 조회", detail={"previous_orders": batch.orders})
-                batch.state, batch.source, batch.orders, batch.rules = "queued", {}, [], {}
+                manual_ids = {c["seq"] for c in batch.source.get("children", []) if c.get("manual_added")}
+                manual_source = {"children": [c for c in batch.source.get("children", []) if c["seq"] in manual_ids],
+                    "products": [p for p in batch.source.get("products", []) if p["child_seq"] in manual_ids]}
+                batch.state, batch.source, batch.orders, batch.rules = "queued", {"manual_source": manual_source}, [], {}
+                batch.manual_lookup = {}
                 batch.progress, batch.total, batch.approved_by, batch.approved_at = 0, 0, None, None
                 batch.sheet_plan, batch.error = {}, ""
                 batch.collected_at = None

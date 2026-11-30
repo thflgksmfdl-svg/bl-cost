@@ -58,6 +58,8 @@ def build_rows(batch, include_zero=()):
         boxes, cbm = decimal(o.get("boxes") or 0), decimal(o.get("cbm") or 0)
         total = decimal(c["total"])
         note = f"중판 주문 {o['jungpan_order']} / 시스템 승인 {batch.id}\n사유: {o['reason']}\n입고오류메시지: {o['memo']}"
+        if o.get("manual_added"):
+            note = "수동 추가건 · 이 BL의 정산에 추가한 주문\n" + note
         bills.append([f"{batch.bl[:4]}-{batch.bl[4:6]}", batch.bl, o["customer"], ", ".join(o["shop_orders"]), ", ".join(o["trackings"]),
             o["mode"], decimal(o["amount"]), hours, decimal(c["free_hours"]), charged, supply, gross-supply, gross,
             boxes, decimal(rules["free_boxes"]), decimal(c["box_excess"]), decimal(c["box_excess"])*decimal(rules["box_cny"]),
@@ -301,6 +303,13 @@ class Sheets:
         columns, headers = self.values([f"'{BILL}'!B4:E{min(14955,props[BILL]['gridProperties']['rowCount'])}", f"'{BILL}'!A3:AD3"])
         if not headers or fingerprint(headers[0]) != BILL_HEADER_HASH:
             raise DataError("청구 입력의 열 구조가 변경되었습니다. 저장을 중단했습니다.")
+        for i, row in enumerate(columns, 4):
+            if not row or str(row[0]) == batch.bl:
+                continue
+            shop_orders = set(re.split(r"[,\s/]+", str(row[2]))) if len(row) > 2 else set()
+            trackings = set(re.split(r"[,\s/]+", str(row[3]))) if len(row) > 3 else set()
+            if any(o.get("manual_added") and (shop_orders & set(o["shop_orders"]) or trackings & set(o["trackings"])) for o in batch.orders):
+                raise DataError(f"수동 추가 주문이 청구 입력 {i}행의 다른 BL에 이미 있습니다. 중복 청구를 막기 위해 저장을 중단했습니다.")
         existing = [i+4 for i,r in enumerate(columns) if r and str(r[0]) == batch.bl]
         snapshots = self.values([f"'{BILL}'!A{r}:AD{r}" for r in existing]) if existing else []
         matches, clear_ids, held = {}, [], []
