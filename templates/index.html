@@ -1,11 +1,24 @@
 {% extends 'base.html' %}{% load static %}{% block content %}
 <main id="main" class="container app">
-  <div class="page-heading"><div><h1>고객 청구 정산</h1><p class="muted">BL을 한 번 조회하면 확정된 청구부터 공유시트에 자동 반영됩니다.</p></div><span class="page-context">중판 작업비</span></div>
-  <section class="lookup" aria-label="BL 조회"><form id="lookup-form">{% csrf_token %}<label for="bl">조회할 BL 번호</label><div class="lookup-control"><input id="bl" name="bl" inputmode="numeric" pattern="20[0-9]{10}" maxlength="12" placeholder="예: 202611240025" required aria-describedby="lookup-help"><button class="primary" id="lookup-button" type="submit">청구 내역 가져오기</button></div><p id="lookup-help" class="help" aria-live="polite">중판에서 조회하고 청구규칙에 따라 계산합니다.</p></form></section>
+  <div class="page-heading"><div><h1>고객 청구 정산</h1><p class="muted">같은 출고의 BL을 함께 조회하고, 청구 내역은 주문별로 확인하세요.</p></div><span class="page-context">중판 작업비</span></div>
+  <section class="lookup" aria-label="BL 조회"><form id="lookup-form">{% csrf_token %}
+    <label for="bl">조회할 BL 번호</label>
+    <p id="lookup-guide" class="help">한 줄에 BL 번호 하나씩 입력하세요. 최대 30줄을 붙여넣을 수 있습니다.</p>
+    <div class="lookup-control"><textarea id="bl" name="bl" rows="4" inputmode="numeric" spellcheck="false" placeholder="202612030050&#10;202612030048" required aria-describedby="lookup-guide lookup-help"></textarea><button class="primary" id="lookup-button" type="submit">청구 내역 가져오기</button></div>
+    <p id="lookup-help" class="help" aria-live="polite"></p>
+  </form></section>
   <details class="lookup-history"><summary>이전에 조회한 BL</summary><div id="history-list" class="history-list"></div></details>
   <section id="workspace" class="workspace" aria-label="고객 청구 결과"><div id="empty" class="empty"><h2>BL을 입력하면 청구할 내역이 표시됩니다.</h2><p>무료 주문은 제외하고, 금액 결정이 필요한 항목만 따로 보여드립니다.</p></div>
+  <section id="bulk-results" class="bulk-results" aria-labelledby="bulk-heading" hidden>
+    <div class="bulk-heading">
+      <div><h2 id="bulk-heading">출고 정산 요약</h2><p id="bulk-status" class="muted" role="status"></p></div>
+      <div class="bulk-amount"><span>전체 청구 합계 <small>VAT 포함</small></span><strong id="bulk-amount"></strong></div>
+    </div>
+    <table class="bulk-table" aria-label="BL별 정산 내역"><thead><tr><th scope="col">BL 번호</th><th scope="col">처리 상태</th><th scope="col">청구금액</th></tr></thead><tbody id="bulk-rows"></tbody></table>
+    <p id="bulk-note" class="help"></p>
+  </section>
   <div id="batch-content" hidden>
-    <div class="batch-heading"><div><p class="muted">조회한 묶음주문</p><h2 id="batch-bl"></h2><p id="source-time" class="help"></p></div><div class="batch-tools"><span id="state" class="badge" role="status"></span><button id="manual-add-button" class="quiet" type="button">＋ 수동 추가건 청구하기</button></div></div>
+    <div class="batch-heading"><div><p class="muted">조회한 묶음주문</p><h2 id="batch-bl" tabindex="-1"></h2><p id="source-time" class="help"></p></div><div class="batch-tools"><span id="state" class="badge" role="status"></span><button id="manual-add-button" class="quiet" type="button">＋ 수동 추가건 청구하기</button></div></div>
     <div id="notice" class="notice" role="status" hidden></div>
     <div id="progress-area" class="progress-area" hidden><label for="progress" id="progress-label">중판 조회 중</label><progress id="progress" max="1" value="0"></progress></div>
     <dl class="summary"><div><dt>확정된 청구 주문</dt><dd id="sum-invoices">0건</dd></div><div><dt>확정 청구금액 합계</dt><dd id="sum-amount">계산 중</dd></div><div><dt>추가 비용 결정</dt><dd id="sum-pending">0건</dd></div></dl>
@@ -23,6 +36,7 @@
     <section class="review-context" aria-labelledby="review-memo-heading">
       <div class="memo-heading"><div><span class="source-label">중판 원문</span><h3 id="review-memo-heading">입고오류메시지</h3></div><div id="review-source-links" class="source-links"></div></div>
       <p id="review-memo" class="memo"></p>
+      <p id="review-shared-cost" class="help" hidden></p>
       <dl id="review-hours" class="work-time-summary" aria-live="polite" aria-atomic="true">
         <div><dt>주문서 상 작업시간</dt><dd id="review-actual-hours"></dd></div>
         <div><dt>해당 주문 기본 무료시간</dt><dd id="review-free-hours"></dd></div>

@@ -36,9 +36,23 @@ def payload(request):
         raise DataError("요청 형식이 올바르지 않습니다.") from None
 
 
+def validate_bl(value):
+    bl = str(value).strip()
+    if not re.fullmatch(r"20[0-9]{10}", bl):
+        raise DataError("12자리 BL 번호를 입력해 주세요.")
+    try:
+        datetime.strptime(bl[:8], "%Y%m%d")
+    except ValueError:
+        raise DataError("BL 앞 8자리의 날짜를 확인해 주세요.") from None
+    return bl
+
+
 def serialized(batch, detail=False):
+    receipt = batch.sheet_result
+    settled = batch.state == "saved" and receipt.get("verified") and receipt.get("synced_revision", batch.revision) == batch.revision
     data = {"id": str(batch.id), "bl": batch.bl, "state": batch.state, "progress": batch.progress,
             "total": batch.total, "summary": batch.summary, "revision": batch.revision, "error": batch.error,
+            "settled": bool(settled), "bulk_lookup": batch.bulk_lookup,
         "created_at": batch.created_at.isoformat(), "updated_at": batch.updated_at.isoformat(), "manual_lookup": batch.manual_lookup}
     data["collected_at"] = batch.collected_at.isoformat() if batch.collected_at else None
     if batch.orders:
@@ -46,7 +60,7 @@ def serialized(batch, detail=False):
     if detail:
         decisions, completed, invoices, manual_orders = [], [], [], []
         for order in batch.orders:
-            o = {k:v for k,v in order.items() if k in {"id","customer","jungpan_order","shop_orders","trackings","mode","amount","memo","opp","boxes","cbm","box_volume","cbm_override","extra_hours","extra_amount","reason","free_hours_override","reviewed","manual_added"}}
+            o = {k:v for k,v in order.items() if k in {"id","customer","jungpan_order","shop_orders","trackings","mode","amount","memo","opp","boxes","cbm","box_volume","cbm_override","extra_hours","extra_amount","reason","free_hours_override","reviewed","manual_added","shared_cost_order","shared_cost_primary","shared_order_count"}}
             issues = review_issues(order, batch.rules)
             c=calculate(order,batch.rules)
             o.update(actual_hours=order["work"].get("작업시간", "0"), review_issues=issues,calculation=c,
@@ -120,13 +134,7 @@ def batches(request):
         return JsonResponse({"batches": [serialized(b) for b in Batch.objects.all()[:100]]})
     try:
         data = payload(request)
-        bl = str(data.get("bl", "")).strip()
-        if not re.fullmatch(r"20\d{10}", bl):
-            raise DataError("12자리 BL 번호를 입력해 주세요.")
-        try:
-            datetime.strptime(bl[:8], "%Y%m%d")
-        except ValueError:
-            raise DataError("BL 앞 8자리의 날짜를 확인해 주세요.") from None
+        bl = validate_bl(data.get("bl", ""))
         with transaction.atomic():
             actor = request.user if request.user.is_authenticated else None
             batch, created = Batch.objects.get_or_create(bl=bl, defaults={"created_by": actor})
@@ -141,6 +149,67 @@ def batches(request):
         return JsonResponse(serialized(batch, True), status=201 if created else 200)
     except DataError as e:
         return JsonResponse({"error": str(e)}, status=400)
+
+
+@never_cache
+@require_http_methods(["GET", "POST"])
+def bulk_lookups(request):
+    try:
+        values = payload(request).get("bls") if request.method == "POST" else request.GET.getlist("bl")
+        if not isinstance(values, list) or not 1 <= len(values) <= 30:
+            raise DataError("BL 번호를 한 번에 1~30개 입력해 주세요.")
+        bls = []
+        for line, value in enumerate(values, 1):
+            try:
+                if not isinstance(value, str):
+                    raise DataError("BL 번호는 문자로 입력해 주세요.")
+                bls.append(validate_bl(value))
+            except DataError as exc:
+                raise DataError(f"{line}번째 BL: {exc}") from None
+    except DataError as e:
+        return JsonResponse({"error": str(e)}, status=400)
+
+    unique = list(dict.fromkeys(bls))
+    if request.method == "POST":
+        actor = request.user if request.user.is_authenticated else None
+        by_bl = {}
+        with transaction.atomic():
+            # Overlapping submissions acquire BL records in the same order.
+            for bl in sorted(unique):
+                batch, created = Batch.objects.get_or_create(bl=bl, defaults={"created_by": actor, "bulk_lookup": True})
+                by_bl[bl] = batch
+                if created:
+                    Audit.objects.create(batch=batch, actor=actor, action="여러 BL 조회 요청")
+    else:
+        by_bl = Batch.objects.in_bulk(unique, field_name="bl")
+    batches = [by_bl[bl] for bl in unique if bl in by_bl]
+    results = [serialized(batch) for batch in batches]
+    order_bl = {}
+    collision = ""
+    for batch, result in zip(batches, results):
+        if not result["summary"].get("invoice_count"):
+            continue
+        for order in batch.orders:
+            calculation = calculate(order, batch.rules)
+            if not calculation["ready"] or not decimal(calculation["total"]):
+                continue
+            if not order["reviewed"] and review_issues(order, batch.rules):
+                continue
+            for number in order["shop_orders"]:
+                first_bl = order_bl.setdefault(number, batch.bl)
+                if first_bl != batch.bl:
+                    collision = f"1688 오더넘버 {number}이 BL {first_bl}과 BL {batch.bl}에 모두 청구되어 있습니다. 중복 금액을 확인한 뒤 전체 합계를 계산할 수 있습니다."
+                    break
+            if collision:
+                break
+        if collision:
+            break
+    return JsonResponse({
+        "batches": results,
+        "missing": [bl for bl in unique if bl not in by_bl],
+        "duplicate_count": len(bls) - len(unique),
+        "collision": collision,
+    })
 
 
 @never_cache
@@ -184,6 +253,8 @@ def edited_order(order, changes, require_reason=True):
         o["cbm_override"] = False
     if "cbm" in changes:
         o["cbm_override"] = True
+    if o.get("shared_cost_primary") is False and any(decimal(o.get(field) or 0) for field in ("opp", "boxes", "cbm")):
+        raise DataError(f"포장재와 CBM 비용은 1688 오더넘버 {o['shared_cost_order']}에만 적용합니다.")
     adjusted = (decimal(o["extra_hours"]) or decimal(o["extra_amount"]) or o["waive_work"] or o["waive_total"] or (o.get("cbm_override") and decimal(o.get("cbm") or 0))
                 or o["manual_total"] is not None or o["free_hours_override"] is not None)
     if require_reason and adjusted and not o["reason"]:

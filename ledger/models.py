@@ -7,6 +7,7 @@ from django.utils import timezone
 class Batch(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     bl = models.CharField(max_length=12, unique=True)
+    bulk_lookup = models.BooleanField(default=False)
     state = models.CharField(max_length=20, default="queued", db_index=True)
     progress = models.PositiveIntegerField(default=0)
     total = models.PositiveIntegerField(default=0)

@@ -4,7 +4,8 @@ const appRoot = document.body.dataset.appRoot || "";
 const money = (v) => `${Number(v || 0).toLocaleString("ko-KR", {maximumFractionDigits:0})}원`;
 const qty = (v) => Number(v || 0).toLocaleString("ko-KR", {maximumFractionDigits:3});
 const labels={queued:"조회 대기",fetching:"중판 조회 중",review:"추가 비용 결정",approved:"시트 자동 반영 대기",saving:"시트 자동 반영 중",saved:"시트 자동 반영 완료",error:"처리 확인 필요"};
-const state={batch:null,status:{},timer:null,order:null,previewTimer:null,previewVersion:0,mutating:false};
+const state={batch:null,group:null,detailRequest:0,status:{},timer:null,order:null,previewTimer:null,previewVersion:0,mutating:false,lookingUp:false};
+const activeStates=["queued","fetching","approved","saving"];
 let lookupToastTimer;
 function lookupToast(show,title="조회 요청을 보냈어요",detail="잠시만 기다려 주세요. 진행 상황은 아래에 표시돼요.",pending=false){
   clearTimeout(lookupToastTimer);
@@ -23,13 +24,99 @@ async function api(url,data){
   let result;try{result=await response.json();}catch{throw Error("서버 응답을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.");}
   if(!response.ok)throw Error(result.error||"요청을 처리하지 못했습니다.");return result;
 }
-async function loadHistory(){const {batches}=await api("/api/batches/");const list=$("#history-list");list.replaceChildren();if(!batches.length)list.append(node("p","아직 조회한 BL이 없습니다.","muted"));for(const b of batches){const button=node("button",`${b.bl} / ${labels[b.state]}`,"quiet");button.type="button";button.disabled=state.mutating;button.onclick=()=>loadBatch(b.id);list.append(button);}}
-function syncUrl(){const url=new URL(location.href);url.search="";url.searchParams.set("batch",state.batch.id);window.history.replaceState({},"",url);}
+async function loadHistory(){const {batches}=await api("/api/batches/");const list=$("#history-list");list.replaceChildren();if(!batches.length)list.append(node("p","아직 조회한 BL이 없습니다.","muted"));for(const b of batches){const button=node("button",`${b.bl} / ${labels[b.state]}`,"quiet");button.type="button";button.disabled=state.mutating;button.onclick=()=>loadBatch(b.id,{leaveGroup:true});list.append(button);}}
+function syncUrl(){
+  const url=new URL(location.href);url.search="";
+  for(const bl of state.group?.bls||[])url.searchParams.append("bl",bl);
+  if(state.batch)url.searchParams.set("batch",state.batch.id);
+  if(state.group?.duplicates)url.searchParams.set("duplicates",state.group.duplicates);
+  window.history.replaceState({},"",url);
+}
 function manualPending(){return ["queued","fetching"].includes(state.batch?.manual_lookup?.state);}
-function schedule(){clearTimeout(state.timer);if(state.batch&&(["queued","fetching","approved","saving"].includes(state.batch.state)||manualPending()))state.timer=setTimeout(async()=>{if($("#review-dialog").open||$("#manual-dialog").open){schedule();return;}await loadBatch(state.batch.id);await loadHistory();},3500);}
-async function loadBatch(id){try{state.batch=await api(`/api/batches/${id}/`);syncUrl();render();schedule();}catch(e){$("#lookup-help").textContent=e.message;}}
-function canEdit(){return ["review","saved"].includes(state.batch.state)&&!state.mutating&&!manualPending();}
+function schedule(){
+  clearTimeout(state.timer);
+  const group=state.group,batch=state.batch;
+  const pollBatch=batch&&(activeStates.includes(batch.state)||manualPending());
+  if(!pollBatch&&!group?.batches.some(b=>activeStates.includes(b.state)))return;
+  state.timer=setTimeout(async()=>{
+    if(state.mutating||state.lookingUp||$("#review-dialog").open||$("#manual-dialog").open){schedule();return;}
+    if(group){
+      try{await refreshGroup(group);}catch(e){if(state.group===group)$("#lookup-help").textContent=e.message;}
+    }
+    if(pollBatch&&state.batch===batch&&state.group===group)await loadBatch(batch.id);
+    if(!group&&state.batch?.id===batch?.id)await loadHistory().catch(()=>{});
+    if(state.group===group)schedule();
+  },3500);
+}
+async function loadBatch(id,{leaveGroup=false,focus=false}={}){
+  if(state.lookingUp||state.mutating)return;
+  const request=++state.detailRequest;
+  try{
+    const batch=await api(`/api/batches/${id}/`);
+    if(request!==state.detailRequest||state.mutating)return;
+    if(leaveGroup)state.group=null;
+    state.batch=batch;syncUrl();renderGroup();render();schedule();
+    if(focus)$("#batch-bl").focus();
+  }catch(e){if(request===state.detailRequest)$("#lookup-help").textContent=e.message;}
+}
+function groupUrl(bls){const query=new URLSearchParams();for(const bl of bls)query.append("bl",bl);return `/api/bulk-lookups/?${query}`;}
+async function refreshGroup(group){
+  const result=await api(groupUrl(group.bls));
+  if(state.group!==group)return;
+  const collisionChanged=(result.collision||"")!==group.collision;
+  group.batches=result.batches;group.missing=result.missing||[];group.collision=result.collision||"";renderGroup();
+  if(collisionChanged&&state.batch&&!state.mutating)render();
+}
+function groupAmount(batch){
+  const amount=batch.summary?.invoice_total;
+  const unavailable=batch.error||["queued","fetching","error"].includes(batch.state)||(batch.state==="saved"&&!batch.settled);
+  return unavailable||!/^\d+$/.test(String(amount))?null:BigInt(amount);
+}
+function renderGroup(){
+  const group=state.group,section=$("#bulk-results");section.hidden=!group;
+  if(!group)return;
+  $("#empty").hidden=true;
+  $("#batch-content").hidden=!state.batch;
+  const rows=$("#bulk-rows"),focused=document.activeElement?.dataset.batchId;
+  const waiting=group.batches.filter(b=>activeStates.includes(b.state)).length;
+  const failed=group.batches.filter(b=>b.error||b.state==="error"||(b.state==="saved"&&!b.settled)).length;
+  const status=[`BL ${group.bls.length}개`, waiting?`처리 중 ${waiting}개`:null, failed?`확인 필요 ${failed}개`:null,
+    group.duplicates?`중복 ${group.duplicates}줄 제외`:null].filter(Boolean).join(" · ");
+  if($("#bulk-status").textContent!==status)$("#bulk-status").textContent=status;
+  const amounts=group.batches.map(groupAmount).filter(v=>v!==null);
+  $("#bulk-amount").textContent=group.collision||!amounts.length?"집계 대기":`${amounts.reduce((sum,v)=>sum+v,0n).toLocaleString("ko-KR")}원`;
+  const note=[group.collision||"BL 번호를 누르면 화주와 1688 오더넘버별 청구를 확인할 수 있습니다.",
+    !group.collision&&group.batches.some(b=>b.settled)?"이미 정산된 금액도 전체 합계에 포함됩니다.":null,
+    amounts.length<group.bls.length?"조회 중이거나 확인이 필요한 BL은 합계에서 제외됩니다.":null,
+    group.batches.some(b=>b.summary?.pending)?"결정 대기 중인 청구는 확정 후 합계에 반영됩니다.":null];
+  $("#bulk-note").textContent=note.filter(Boolean).join(" ");
+  rows.replaceChildren();
+  for(const b of group.batches){
+    const row=node("tr"),bl=node("th"),button=node("button",b.bl,"text-button"),status=node("td"),amount=node("td");
+    bl.scope="row";button.type="button";button.dataset.batchId=b.id;button.disabled=state.mutating;
+    button.setAttribute("aria-label",`BL ${b.bl} 정산 내역 보기`);
+    if(state.batch?.id===b.id){row.dataset.selected="";button.setAttribute("aria-current","true");}
+    button.onclick=()=>loadBatch(b.id,{focus:true});bl.append(button);
+    const statusLabel=b.error?(b.collected_at?"정산 확인 필요":"조회 실패"):b.settled?(group.previouslySettled.has(b.id)?"이미 정산됨":"정산 완료"):b.state==="saved"?"시트 반영 확인 필요":b.state==="review"?(b.summary?.pending?"추가 비용 결정":"조회 완료"):labels[b.state];
+    status.append(node("span",statusLabel,b.error?"bulk-error":undefined));
+    if(b.error)status.append(node("p",b.error));
+    const subtotal=groupAmount(b);
+    amount.append(node("strong",subtotal===null?"—":`${subtotal.toLocaleString("ko-KR")}원`));
+    if(subtotal!==null)amount.append(node("p",`${b.summary.invoice_count}건`));
+    row.append(bl,status,amount);rows.append(row);
+    if(focused===b.id)button.focus({preventScroll:true});
+  }
+  for(const number of group.missing){const row=node("tr");row.append(node("th",number),node("td","저장된 조회 없음"),node("td","—"));rows.append(row);}
+  if(!waiting&&!state.mutating)lookupToast(false);
+}
+function openGroup(bls,result,duplicates=result.duplicate_count||0){
+  state.group={bls:[...new Set(bls)],batches:result.batches,missing:result.missing||[],duplicates,collision:result.collision||"",
+    previouslySettled:new Set(result.batches.filter(b=>b.settled).map(b=>b.id))};
+  state.batch=null;syncUrl();renderGroup();schedule();
+}
+function canEdit(){return ["review","saved"].includes(state.batch.state)&&!state.mutating&&!state.lookingUp&&!manualPending();}
 function canCopy(){const b=state.batch,r=b.sheet_result||{};return !b.error&&["review","saved"].includes(b.state)&&r.verified&&(r.synced_revision===b.revision||(r.synced_revision===undefined&&b.state==="saved"));}
+function canCopyInvoice(){return !state.group?.collision&&canCopy();}
 function renderSheetReceipt(){
   const b=state.batch,r=b.sheet_result||{},target=r.targets?.["청구 입력(내가 입력)"],count=Number(target?.count||0),receipt=$("#sheet-receipt"),link=$("#sheet-record-link");
   receipt.hidden=link.hidden=!canCopy()||!count;
@@ -50,7 +137,7 @@ function render(){
   $("#sum-invoices").textContent=loading?"조회 중":`${s.invoice_count||0}건`;$("#sum-amount").textContent=loading?"조회 중":b.rules?.version?money(s.invoice_total):"계산 기준 확인";$("#sum-pending").textContent=loading?"조회 중":`${s.pending||0}건`;
   const pending=b.decisions?.length||0,completed=b.completed_decisions?.length||0;
   $("#decision-section").hidden=!pending&&!completed;$("#decision-count").textContent=pending?`${pending}건 결정 필요`:"모두 결정했어요";$("#decision-help").textContent=pending?"입고오류메시지를 보고 추가로 받을 시간이나 금액을 정하세요. 결정한 내역은 언제든 다시 수정할 수 있습니다.":"추가 비용 결정을 마쳤습니다. 잘못 입력했다면 아래 완료 내역에서 수정하세요.";renderDecisions();renderCompleted();renderInvoices();
-  $("#invoice-help").textContent=loading?"조회가 끝나면 확정된 청구부터 자동 반영됩니다.":processing?"시트 저장·검산이 끝나면 청구 문구를 복사할 수 있습니다.":b.error?"저장 문제를 해결한 뒤 청구 문구를 복사해 주세요.":b.invoices.length?"부가세 포함 금액이며 10원 미만은 절사합니다. 시트에 반영된 청구 문구를 기존 결제 링크와 함께 전달하세요.":s.pending?"추가 비용을 결정하면 해당 주문이 여기에 표시되고 시트도 자동 갱신됩니다.":"청구할 금액이 없습니다.";
+  $("#invoice-help").textContent=state.group?.collision?"출고 요약에서 중복 청구를 확인해 주세요.":loading?"조회가 끝나면 확정된 청구부터 자동 반영됩니다.":processing?"시트 저장·검산이 끝나면 청구 문구를 복사할 수 있습니다.":b.error?"저장 문제를 해결한 뒤 청구 문구를 복사해 주세요.":b.invoices.length?"부가세 포함 금액이며 10원 미만은 절사합니다. 시트에 반영된 청구 문구를 기존 결제 링크와 함께 전달하세요.":s.pending?"추가 비용을 결정하면 해당 주문이 여기에 표시되고 시트도 자동 갱신됩니다.":"청구할 금액이 없습니다.";
   let syncHelp;
   if(loading)syncHelp="조회가 끝나면 확정된 청구부터 자동으로 시트에 저장합니다.";
   else if(processing)syncHelp="확정된 청구를 저장하고 금액을 확인합니다. 중판을 다시 조회하지 않습니다.";
@@ -77,7 +164,17 @@ function renderManual(){
   const list=$("#manual-added-list");list.replaceChildren();
   for(const o of orders){const row=node("div",undefined,"manual-order-row");row.append(identity(o),node("p",o.review_issues.length&&!o.reviewed?"추가 비용 결정 필요":o.calculation.ready?`청구 ${money(o.calculation.total)}`:"정보 확인 필요","help"));list.append(row);}
 }
-function identity(o){const block=node("div",undefined,"bill-identity");if(o.manual_added)block.append(node("span","수동 추가건","manual-label"));block.append(node("h3",o.customer||"고객명 확인 필요"),node("p",`주문번호 ${o.shop_orders.join(", ")}`,"identifier"));return block;}
+function sharedCostNote(o){
+  if(!o.shared_cost_order)return "";
+  return o.shared_cost_primary?"같은 주문서의 공통 포장·CBM 비용은 이 오더에만 반영됩니다.":`공통 포장·CBM 비용은 오더 ${o.shared_cost_order}에 반영됩니다.`;
+}
+function identity(o){
+  const block=node("div",undefined,"bill-identity");
+  if(o.manual_added)block.append(node("span","수동 추가건","manual-label"));
+  block.append(node("h3",o.customer||"고객명 확인 필요"),node("p",`주문번호 ${o.shop_orders.join(", ")}`,"identifier"));
+  const shared=sharedCostNote(o);if(shared)block.append(node("p",shared,"help"));
+  return block;
+}
 function correctionIssues(o){return o.review_issues.filter(i=>!["opp","cost"].includes(i.kind));}
 function cbmQty(v){return Number(v||0).toLocaleString("ko-KR",{maximumFractionDigits:6});}
 function volumeRule(c){return c.ready?`무료 3 CBM · 초과 ${cbmQty(c.cbm_excess)} CBM · 부피 추가비 ${money(c.cbm_charge)} (VAT 포함)${Number(c.cbm_charge)?" · 총 청구금액에 자동 합산됨 · 별도 추가금 입력 불필요":""}`:c.error;}
@@ -102,17 +199,20 @@ function renderInvoices(){const list=$("#invoices");list.replaceChildren();for(c
   const article=node("article",undefined,"invoice-row"),header=node("div",undefined,"invoice-heading"),total=node("div",undefined,"invoice-total");total.append(node("span","최종 청구액 (VAT 포함)"),node("strong",money(o.calculation.total),"invoice-amount"));header.append(identity(o),total);article.append(header);
   const c=o.calculation,breakdown=node("dl",undefined,"invoice-breakdown");for(const [label,value] of [["작업비",c.work_charge],["박스비",c.box_charge],["부피 추가비 (VAT 포함)",c.cbm_charge],["추가시간",c.extra_time_charge],["별도 추가금",c.extra_amount]])if(Number(value)){const part=node("div");part.append(node("dt",label),node("dd",money(value)));breakdown.append(part);}article.append(breakdown);
   const volume=volumeDetails(o);if(volume)article.append(volume);
-  const tools=node("div",undefined,"invoice-tools"),details=node("details",undefined,"message-preview"),summary=node("summary","청구 문구 보기"),text=node("textarea");details.hidden=!canCopy();text.value=o.message;text.readOnly=true;text.rows=7;text.setAttribute("aria-label",`${o.customer} 고객 청구 문구`);details.append(summary,text);
-  const actions=node("div",undefined,"invoice-actions"),copy=node("button","청구 문구 복사","primary");copy.type="button";copy.disabled=!canCopy();copy.onclick=async()=>{try{await navigator.clipboard.writeText(o.message);copy.textContent="복사됨";}catch{details.open=true;text.focus();text.select();copy.textContent="선택된 문구를 복사하세요";}};actions.append(copy);
+  const tools=node("div",undefined,"invoice-tools"),details=node("details",undefined,"message-preview"),summary=node("summary","청구 문구 보기"),text=node("textarea");details.hidden=!canCopyInvoice();text.value=o.message;text.readOnly=true;text.rows=7;text.setAttribute("aria-label",`${o.customer} 고객 청구 문구`);details.append(summary,text);
+  const actions=node("div",undefined,"invoice-actions"),copy=node("button","청구 문구 복사","primary");copy.type="button";copy.disabled=!canCopyInvoice();copy.onclick=async()=>{if(!canCopyInvoice())return;try{await navigator.clipboard.writeText(o.message);copy.textContent="복사됨";}catch{details.open=true;text.focus();text.select();copy.textContent="선택된 문구를 복사하세요";}};actions.append(copy);
   if(canEdit()){const edit=node("button","비용 수정","quiet");edit.type="button";edit.onclick=()=>openOrder(o);actions.append(edit);}tools.append(details,actions);article.append(tools);list.append(article);
 }}
 function openOrder(o){if(!canEdit())return;state.order=o;state.previewVersion++;const form=$("#review-form");$("#review-title").textContent=o.reviewed?"추가 비용 수정":"추가 비용 결정";$("#review-save").textContent=o.reviewed?"수정 내용 저장":"추가 청구 반영";$("#review-subtitle").textContent=o.customer||"고객명 확인 필요";$("#review-order").textContent=`주문번호 ${o.shop_orders.join(", ")}`;$("#review-amount").textContent=`￥${qty(o.amount)}`;$("#review-base").textContent=o.calculation.ready?money(o.calculation.base):"계산 대기";$("#review-memo").textContent=o.memo||"등록된 입고오류메시지가 없습니다.";$("#review-source-links").replaceChildren(sourceLinks(o));
+  const shared=sharedCostNote(o);$("#review-shared-cost").textContent=shared;$("#review-shared-cost").hidden=!shared;
   const volume=volumeDetails(o);$("#review-volume").replaceChildren();$("#review-volume").hidden=!volume;if(volume){volume.open=!o.box_volume.error;$("#review-volume").append(volume);}
   $("#review-question").textContent="추가할 시간·금액만 입력하세요. 청구하지 않는 항목은 0으로 두세요.";const decisions=$("#review-decisions");decisions.replaceChildren();for(const i of correctionIssues(o)){const li=node("li");li.append(node("strong",i.text),node("p",i.action));decisions.append(li);}decisions.hidden=!decisions.childElementCount;
   for(const el of form.elements){if(el.name){el.value=o[el.name]??"";el.disabled=false;el.required=false;}}form.elements.reason.value=o.reason&&o.reason!=="추가 청구 없음"?o.reason:o.memo.slice(0,1000);
   for(const [id,name,show] of [["customer","customer",o.review_issues.some(i=>i.kind==="customer")],["mode","mode",o.review_issues.some(i=>i.kind==="mode")],["opp","opp",o.review_issues.some(i=>i.kind==="quantity")&&/opp|봉투/i.test(o.memo)],["boxes","boxes",(o.box_volume&&o.review_issues.some(i=>i.kind==="cbm"))||(o.review_issues.some(i=>i.kind==="quantity")&&/박스/.test(o.memo))],["free-hours","free_hours_override",o.review_issues.some(i=>i.kind==="free_hours")]]){const el=form.elements[name];$(`#${id}-field`).hidden=!show;el.disabled=!show;el.required=show&&name!=="free_hours_override";}
-  form.elements.cbm.required=true;if(!o.cbm_override&&o.review_issues.some(i=>i.kind==="cbm"))form.elements.cbm.value="";
-  $("#review-decline").hidden=!canDecline(o);$("#review-error").textContent="";preview(form.elements.cbm.value===""?{ready:false,error:"주문건 전체 CBM을 입력해 주세요."}:o.calculation);$("#review-dialog").showModal();
+  const ownsVolume=!o.shared_cost_order||o.shared_cost_primary;
+  $(".cbm-entry").hidden=!ownsVolume;form.elements.cbm.required=ownsVolume;form.elements.cbm.disabled=!ownsVolume;
+  if(ownsVolume&&!o.cbm_override&&o.review_issues.some(i=>i.kind==="cbm"))form.elements.cbm.value="";
+  $("#review-decline").hidden=!canDecline(o);$("#review-error").textContent="";preview(ownsVolume&&form.elements.cbm.value===""?{ready:false,error:"주문건 전체 CBM을 입력해 주세요."}:o.calculation);$("#review-dialog").showModal();
 }
 function changes(){const out={reviewed:true};for(const el of $("#review-form").elements)if(el.name&&!el.disabled)out[el.name]=el.value;return out;}
 function previewHours(c,pending=false){
@@ -128,15 +228,36 @@ function preview(c){previewHours(c);for(const [id,key] of [["base","work_box_cha
   $("#cbm-summary").textContent=c.ready?`초과 ${cbmQty(c.cbm_excess)} CBM · ${money(c.cbm_charge)} (VAT 포함)`:c.error||"계산 대기";
   const volume=$("#review-volume .cbm-rule");if(volume)volume.textContent=volumeRule(c);$("#review-included").hidden=!(c.ready&&Number(c.box_charge));$("#review-included").textContent=c.ready&&Number(c.box_charge)?`초과 박스비 ${money(c.box_charge)} 포함 · 추가금에 다시 더하지 마세요.`:"";}
 async function action(name,data={}){
-  if(state.mutating)throw Error("앞선 처리가 끝나면 다시 시도해 주세요.");
+  if(state.mutating||state.lookingUp)throw Error("앞선 처리가 끝나면 다시 시도해 주세요.");
   state.mutating=true;
   clearTimeout(state.previewTimer);state.previewVersion++;
   const titles={manual_add:"수동 주문 조회를 요청하고 있어요",edit:"결정을 저장하고 있어요",sync:"시트 자동 반영을 준비하고 있어요",rules:"청구규칙을 확인하고 있어요",refresh:"중판 조회를 준비하고 있어요",retry:"다시 처리를 준비하고 있어요"};
-  try{render();lookupToast(true,titles[name]||"처리 중이에요","잠시만 기다려 주세요. 완료되면 화면에 반영돼요.",true);state.batch=await api(`/api/batches/${state.batch.id}/${name}/`,{revision:state.batch.revision,...data});render();schedule();await loadHistory();}
-  finally{state.mutating=false;lookupToast(false);render();}
+  try{render();renderGroup();lookupToast(true,titles[name]||"처리 중이에요","잠시만 기다려 주세요. 완료되면 화면에 반영돼요.",true);state.batch=await api(`/api/batches/${state.batch.id}/${name}/`,{revision:state.batch.revision,...data});render();schedule();await loadHistory();}
+  finally{state.mutating=false;lookupToast(false);render();renderGroup();}
 }
 async function declineOrder(o,button){if(state.mutating)return;busy(button,true);try{await action("edit",{order_id:o.id,changes:{extra_hours:"0",extra_amount:"0",reason:o.reason||"추가 청구 없음",reviewed:true}});$("#review-dialog").close();}catch(e){if($("#review-dialog").open)$("#review-error").textContent=e.message;else notice(e.message);}finally{busy(button,false);}}
-$("#lookup-form").onsubmit=async e=>{e.preventDefault();if(state.mutating)return;busy($("#lookup-button"),true);lookupToast(true);$("#lookup-help").textContent="중판 조회를 요청하고 있습니다.";try{state.batch=await api("/api/batches/",{bl:$("#bl").value.trim()});syncUrl();render();await loadHistory();schedule();$("#lookup-help").textContent="확정된 청구는 자동 반영됩니다. 결정이 필요한 추가 비용만 확인해 주세요.";}catch(e){lookupToast(false);$("#lookup-help").textContent=e.message;}finally{busy($("#lookup-button"),false);}};
+$("#lookup-form").onsubmit=async e=>{
+  e.preventDefault();
+  const button=$("#lookup-button"),help=$("#lookup-help");
+  if(state.mutating||state.lookingUp)return;
+  const bls=$("#bl").value.split(/\r?\n/).map(line=>line.trim()).filter(Boolean);
+  if(!bls.length){help.textContent="조회할 BL 번호를 입력해 주세요.";return;}
+  if(bls.length>30){help.textContent="BL은 한 번에 최대 30줄까지 입력할 수 있습니다.";return;}
+  clearTimeout(state.timer);++state.detailRequest;state.lookingUp=true;busy(button,true);lookupToast(true);
+  help.textContent="중판 조회를 요청하고 있습니다.";
+  try{
+    if(bls.length===1){
+      const batch=await api("/api/batches/",{bl:bls[0]});
+      state.group=null;state.batch=batch;syncUrl();renderGroup();render();
+      help.textContent=batch.settled?"이미 정산된 BL입니다. 저장된 내역을 표시했습니다.":"확정된 청구는 자동 반영됩니다.";
+    }else{
+      const result=await api("/api/bulk-lookups/",{bls});
+      openGroup(bls,result);help.textContent="";
+    }
+    await loadHistory();
+  }catch(e){lookupToast(false);help.textContent=e.message;}
+  finally{state.lookingUp=false;busy(button,false);if(state.batch)render();schedule();}
+};
 $("#close-dialog").onclick=()=>$("#review-dialog").close();$("#review-dialog").addEventListener("cancel",e=>{if(state.mutating)e.preventDefault();});$("#review-dialog").addEventListener("close",()=>{clearTimeout(state.previewTimer);state.previewVersion++;if(["approved","saving"].includes(state.batch.state))render();schedule();});
 $("#review-form").oninput=()=>{clearTimeout(state.previewTimer);preview({ready:false,error:"입력한 값으로 계산 중입니다."});previewHours({ready:false},true);const version=++state.previewVersion;state.previewTimer=setTimeout(async()=>{try{const r=await api(`/api/batches/${state.batch.id}/preview/`,{revision:state.batch.revision,order_id:state.order.id,changes:changes()});if(version===state.previewVersion){preview(r.calculation);$("#review-error").textContent="";}}catch(e){if(version===state.previewVersion){preview({ready:false,error:e.message});$("#review-error").textContent=e.message;}}},350);};
 $("#manual-add-button").onclick=()=>{if(!canEdit())return;$("#manual-batch").textContent=`BL ${state.batch.bl} 정산에 추가`;$("#manual-number").value="";$("#manual-error").textContent="";$("#manual-dialog").showModal();};
@@ -145,4 +266,15 @@ $("#manual-form").onsubmit=async e=>{e.preventDefault();if(state.mutating)return
 $("#review-decline").onclick=()=>declineOrder(state.order,$("#review-decline"));$("#review-form").onsubmit=async e=>{e.preventDefault();if(state.mutating)return;busy($("#review-save"),true);try{await action("edit",{order_id:state.order.id,changes:changes()});$("#review-dialog").close();}catch(e){$("#review-error").textContent=e.message;}finally{busy($("#review-save"),false);}};
 for(const actionName of ["rules","refresh","sync"]){$(`#${actionName}-button`).onclick=async()=>{if(actionName==="refresh"&&!confirm("기존 추가 비용 결정을 초기화하고 최신 중판 내역으로 다시 계산·자동 반영할까요? 이전 결정은 이력에 남습니다."))return;try{await action(actionName,actionName==="refresh"?{confirm_discard:true}:{});}catch(e){notice(e.message);}};}
 $("#retry-button").onclick=async()=>{try{await action(state.batch.state==="error"?"retry":state.batch.rules?.version?"sync":"rules");}catch(e){notice(e.message);}};
-(async()=>{try{state.status=await api("/api/status/");await loadHistory();const id=new URL(location.href).searchParams.get("batch");if(id)await loadBatch(id);}catch(e){$("#lookup-help").textContent=e.message;}})();
+(async()=>{
+  try{
+    state.status=await api("/api/status/");await loadHistory();
+    const query=new URL(location.href).searchParams,bls=query.getAll("bl"),id=query.get("batch");
+    if(bls.length){
+      const result=await api(groupUrl(bls));
+      const duplicates=Math.min(29,Math.max(0,Number.parseInt(query.get("duplicates"),10)||0));
+      openGroup(bls,result,duplicates);$("#bl").value=bls.join("\n");
+      if(result.batches.some(b=>b.id===id))await loadBatch(id);
+    }else if(id)await loadBatch(id);
+  }catch(e){$("#lookup-help").textContent=e.message;}
+})();

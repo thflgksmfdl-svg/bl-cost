@@ -114,7 +114,7 @@ def build_report(source, batches, previous=None):
         try:
             original = summarize(assemble(batch.source), {})
             same = summary["orders"] == original["orders"] and summary["products"] == original["products"] and all(decimal(summary["work"].get(k, 0)) == decimal(original["work"].get(k, 0)) for k in WORK)
-            complete = original["orders"] == len(batch.source.get("children", []))
+            complete = {str(c["seq"]) for c in batch.source["children"]} == {str(p["child_seq"]) for p in batch.source["products"]}
             verification = "원본·DB 일치" if same and complete else "확인 필요"
             if not same or not complete:
                 differences.append("수집 원본과 DB 작업 집계 차이")
@@ -132,7 +132,7 @@ def build_report(source, batches, previous=None):
         calcs = [calculate(o, batch.rules) for o in batch.orders]
         cost = str(sum((decimal(c["cost"]) for c in calcs), Decimal(0))) if all(c["ready"] for c in calcs) else None
         rows[batch.bl] = {"bl": batch.bl, "batch_id": str(batch.id), "source": "중판 조회", "source_at": batch.collected_at.isoformat(),
-            "orders": summary["orders"], "products": summary["products"], "work": {k: summary["work"].get(k, "0") for k in WORK},
+            "orders": len({o["jungpan_order"] for o in batch.orders}), "products": summary["products"], "work": {k: summary["work"].get(k, "0") for k in WORK},
             "pending": summary["pending"], "invoice_count": summary["invoice_count"], "invoice_total": summary["invoice_total"],
             "cost": cost, "cost_basis": "조회 당시 단가 기준 추정 · CBM·포장 규격 미확정",
             "verification": verification, "differences": differences, "legacy": old}

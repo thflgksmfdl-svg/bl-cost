@@ -140,3 +140,12 @@ test('manual lookups prevent edits while preserving already verified billing',()
   r.run('state.batch.manual_lookup={state:"error",error:"다른 BL에서 정산 중"}');
   assert.equal(r.run('manualPending()'),false);assert.equal(r.run('canEdit()'),true);
 });
+
+test('a shipment with overlapping historical charges keeps receipts and holds invoice copying',()=>{
+  const r=setup(saved());
+  r.run('state.group={collision:"기존 청구 중복"}');
+  assert.equal(r.run('canCopy()'),true);
+  assert.equal(r.run('canCopyInvoice()'),false);
+  r.run('state.group=null');
+  assert.equal(r.run('canCopyInvoice()'),true);
+});

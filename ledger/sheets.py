@@ -303,21 +303,33 @@ class Sheets:
         columns, headers = self.values([f"'{BILL}'!B4:E{min(14955,props[BILL]['gridProperties']['rowCount'])}", f"'{BILL}'!A3:AD3"])
         if not headers or fingerprint(headers[0]) != BILL_HEADER_HASH:
             raise DataError("청구 입력의 열 구조가 변경되었습니다. 저장을 중단했습니다.")
+        bulk = getattr(batch, "bulk_lookup", False)
+        if bulk and any(len(order["shop_orders"]) > 1 for order in batch.orders):
+            raise DataError("1688 오더넘버가 여러 개인 중판 주문의 비용을 확인하기 전까지 저장을 보류했습니다.")
+        bulk_shop_orders = {number for order in batch.orders for number in order["shop_orders"]} if bulk else set()
         for i, row in enumerate(columns, 4):
             if not row or str(row[0]) == batch.bl:
                 continue
             shop_orders = set(re.split(r"[,\s/]+", str(row[2]))) if len(row) > 2 else set()
             trackings = set(re.split(r"[,\s/]+", str(row[3]))) if len(row) > 3 else set()
-            if any(o.get("manual_added") and (shop_orders & set(o["shop_orders"]) or trackings & set(o["trackings"])) for o in batch.orders):
+            duplicate_orders = bulk_shop_orders & shop_orders
+            if duplicate_orders:
+                raise DataError(f"1688 오더넘버 {min(duplicate_orders)}은 청구 입력 {i}행의 BL {row[0]}에 이미 있습니다. 중복 청구 방지를 위해 저장을 중단했습니다.")
+            if not bulk and any(o.get("manual_added") and (shop_orders & set(o["shop_orders"]) or trackings & set(o["trackings"])) for o in batch.orders):
                 raise DataError(f"수동 추가 주문이 청구 입력 {i}행의 다른 BL에 이미 있습니다. 중복 청구를 막기 위해 저장을 중단했습니다.")
         existing = [i+4 for i,r in enumerate(columns) if r and str(r[0]) == batch.bl]
         snapshots = self.values([f"'{BILL}'!A{r}:AD{r}" for r in existing]) if existing else []
         matches, clear_ids, held = {}, [], []
         for rownum, values in zip(existing, snapshots):
             row = values[0] if values else []
+            previous = decimal(row[25] or 0) if len(row)>25 else Decimal(0)
+            if bulk and previous and not getattr(batch, "sheet_result", {}).get("verified"):
+                raise DataError(f"BL {batch.bl}은 청구 입력 {rownum}행에 이미 정산된 내역이 있어 기존 청구를 보존했습니다.")
             tracks = set(re.split(r"[,\s/]+", str(row[4]).strip())) if len(row)>4 and row[4] else set()
             candidates = [o for o in batch.orders if tracks and tracks <= set(o["trackings"])]
-            previous = decimal(row[25] or 0) if len(row)>25 else Decimal(0)
+            if bulk:
+                order_numbers = set(re.split(r"[,\s/]+", str(row[3]).strip())) if len(row) > 3 and row[3] else set()
+                candidates = [o for o in candidates if order_numbers == set(o["shop_orders"])]
             if len(candidates) != 1:
                 if previous:
                     raise DataError(f"청구 입력 {rownum}행의 트래킹을 원본 주문 한 건과 연결하지 못했습니다. 기존 행을 확인해 주세요.")

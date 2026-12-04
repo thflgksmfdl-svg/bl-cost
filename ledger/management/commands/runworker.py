@@ -10,7 +10,7 @@ from ledger.jungpan import Jungpan
 from ledger.models import Audit, Batch, ReportSnapshot
 from ledger.reports import queue_reports, sync_reports
 from ledger.sheets import Sheets
-from ledger.manual_orders import check_owner, duplicate_order, merge_source, process_manual
+from ledger.manual_orders import check_owner, duplicate_order, merge_source, previously_settled_orders, process_manual
 
 logger = logging.getLogger(__name__)
 
@@ -30,18 +30,35 @@ def process(batch):
                 Batch.objects.filter(pk=batch.pk).update(source={**source, "manual_source": manual_source}, progress=done, total=total, updated_at=timezone.now())
         with Jungpan() as jp:
             source = jp.collect(batch.bl, checkpoint, cached=batch.source)
+        if batch.bulk_lookup:
+            source["split_shop_orders"] = True
         orders = assemble(source)
-        for other in Batch.objects.exclude(pk=batch.pk).only("bl", "orders"):
-            for candidate in orders:
-                if duplicate_order([o for o in other.orders if o.get("manual_added")], candidate):
-                    raise DataError(f"주문 {candidate['jungpan_order']}은 BL {other.bl}에 수동 추가되어 있습니다. 중복 청구를 막기 위해 조회를 보류했습니다.")
+        shop_orders = {number for order in orders for number in order["shop_orders"]}
+        for other in Batch.objects.exclude(pk=batch.pk).only("bl", "orders", "bulk_lookup", "sheet_result").iterator():
+            if batch.bulk_lookup or other.bulk_lookup:
+                matching = shop_orders.intersection(number for order in previously_settled_orders(other) for number in order["shop_orders"])
+                if matching:
+                    number = min(matching)
+                    raise DataError(f"1688 오더넘버 {number}은 BL {other.bl}에 이미 있습니다. 중복 청구 방지를 위해 이 BL의 정산을 보류했습니다.")
+            else:
+                manually_added = [o for o in other.orders if o.get("manual_added")]
+                for candidate in orders:
+                    if duplicate_order(manually_added, candidate):
+                        raise DataError(f"주문 {candidate['jungpan_order']}은 BL {other.bl}에 수동 추가되어 있습니다. 중복 청구를 막기 위해 조회를 보류했습니다.")
         for child in manual_source["children"]:
             addition = {"children": [child], "products": [p for p in manual_source["products"] if p["child_seq"] == child["seq"]]}
-            candidate = assemble(addition)[0]
-            if not duplicate_order(orders, candidate):
+            if batch.bulk_lookup:
+                addition["split_shop_orders"] = True
+            candidates = assemble(addition)
+            duplicates = [duplicate_order(orders, candidate, exact_shop_order=batch.bulk_lookup) for candidate in candidates]
+            if all(duplicates):
+                continue
+            if any(duplicates):
+                raise DataError(f"중판 주문 {child['number']}의 일부 1688 오더넘버만 원본과 겹쳐 비용 확인이 필요합니다.")
+            for candidate in candidates:
                 check_owner(candidate, batch)
-                source = merge_source(source, addition)
-                orders.append(candidate)
+            source = merge_source(source, addition)
+            orders.extend(candidates)
         try:
             rules = Sheets().rules(f"{batch.bl[:4]}-{batch.bl[4:6]}")
             error = ""

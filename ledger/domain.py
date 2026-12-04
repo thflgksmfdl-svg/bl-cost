@@ -36,7 +36,7 @@ def source_fingerprint(source):
 
 
 def review_issues(order, rules):
-    memo = order.get("memo", "")
+    memo = order.get("memo", "") if order.get("shared_cost_primary", True) else ""
     issues = []
     def add(kind, text, action):
         issues.append({"kind": kind, "text": text, "action": action})
@@ -170,6 +170,33 @@ def packaging(memo):
     return out
 
 
+def split_amounts(products, by_child):
+    groups = {}
+    for product in products:
+        by_order = groups.setdefault(str(product["child_seq"]), {})
+        by_order.setdefault(product["order"], []).append(product)
+    split = {}
+    for child_key, group in groups.items():
+        if len(group) < 2:
+            continue
+        child = by_child.get(child_key)
+        if not child:
+            raise DataError("상품과 하위 주문의 연결이 맞지 않습니다.")
+        amounts = {}
+        for number, rows in group.items():
+            total = Decimal(0)
+            for row in rows:
+                match = re.fullmatch(r"[¥￥]?\s*((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)", str(row.get("item_amount", "")).strip())
+                if not match:
+                    raise DataError(f"중판 주문 {child['number']}의 상품별 구매금액이 불명확해 1688 주문별 정산을 보류했습니다.")
+                total += decimal(match[1])
+            amounts[number] = total
+        if sum(amounts.values()) != decimal(child["amount"]):
+            raise DataError(f"중판 주문 {child['number']}의 상품별 구매금액 합계가 주문서 금액과 달라 1688 주문별 정산을 보류했습니다.")
+        split[child_key] = amounts
+    return split
+
+
 def assemble(source):
     by_child = {str(c["seq"]): c for c in source["children"]}
     if len(by_child) != len(source["children"]) or not by_child:
@@ -178,6 +205,7 @@ def assemble(source):
     work_groups = {}
     seen_units = set()
     shop_owners = {}
+    amounts = split_amounts(source["products"], by_child) if source.get("split_shop_orders") else {}
     for p in source["products"]:
         if p["unit"] in seen_units or not p.get("order") or not p.get("tracking"):
             raise DataError("상품 식별번호가 중복되었거나 오더넘버·트래킹이 누락되었습니다.")
@@ -185,10 +213,14 @@ def assemble(source):
         child = by_child.get(str(p["child_seq"]))
         if not child:
             raise DataError("상품과 하위 주문의 연결이 맞지 않습니다.")
-        key = str(child["seq"])
+        child_key = str(child["seq"])
+        shop_amounts = amounts.get(child_key)
+        primary = next(iter(shop_amounts)) if shop_amounts else None
+        has_shared_costs = not primary or p["order"] == primary
+        key = f"{child_key}/{p['order']}" if shop_amounts else child_key
         if key not in grouped:
-            pack = packaging(child.get("ware_err", ""))
-            box_field = decimal(child.get("box_field") or 0)
+            pack = packaging(child.get("ware_err", "") if has_shared_costs else "")
+            box_field = decimal(child.get("box_field") or 0) if has_shared_costs else Decimal(0)
             if box_field != box_field.to_integral_value():
                 raise DataError("중판 박스 선택값이 정수가 아닙니다.")
             box_conflict = bool(box_field and pack["boxes"] is not None and box_field != pack["boxes"])
@@ -200,13 +232,15 @@ def assemble(source):
             grouped[key] = {"id": key, "jungpan_order": child["number"], "shop_orders": [], "trackings": [],
                 "customer": child.get("recipient", ""), "member": child.get("member", ""), "mode": mode,
                 "manual_added": bool(child.get("manual_added")),
-                "amount": str(decimal(child["amount"])), "work": {}, "products": [], "memo": memo,
+                "amount": str(shop_amounts[p["order"]] if shop_amounts else decimal(child["amount"])), "work": {}, "products": [], "memo": memo,
                 "admin_memo": child.get("admin_memo", ""),
                 "opp": pack["opp"], "boxes": pack["boxes"], "cbm": (pack["box_volume"] or {}).get("cbm", "0"),
                 "box_volume": pack["box_volume"], "warnings": [],
                 "review_required": False, "reviewed": False,
                 "extra_hours": "0", "extra_amount": "0", "reason": "", "waive_work": False,
                 "waive_total": False, "manual_total": None, "free_hours_override": None}
+            if shop_amounts:
+                grouped[key].update(shared_cost_order=primary, shared_cost_primary=has_shared_costs, shared_order_count=len(shop_amounts))
             if box_conflict:
                 grouped[key]["warnings"].append(f"박스 선택값 {box_field}개와 메모 {pack['boxes']}개가 다릅니다. 실사용량을 확인해 주세요.")
                 grouped[key]["review_required"] = True
@@ -217,13 +251,22 @@ def assemble(source):
                 o[field].append(value)
         shop_owners.setdefault(p["order"], set()).add(key)
         for name, value in first_work(p.get("work", "")).items():
-            wk = (key, p["tracking"], name)
-            if wk in work_groups and work_groups[wk] != value:
-                raise DataError("같은 트래킹의 작업수량이 서로 다릅니다. 원본 확인이 필요합니다.")
-            work_groups[wk] = value
-    for (child, _, name), value in work_groups.items():
-        w = grouped[child]["work"]
+            wk = (child_key, p["tracking"], name)
+            if wk in work_groups:
+                owner, previous = work_groups[wk]
+                if decimal(previous) != decimal(value):
+                    raise DataError("같은 트래킹의 작업수량이 서로 다릅니다. 원본 확인이 필요합니다.")
+                if owner != key and name == "작업시간" and decimal(value):
+                    raise DataError(f"트래킹 {p['tracking']}의 작업시간이 여러 1688 주문에 기록되어, 어느 주문에 청구할지 확인이 필요합니다.")
+                if owner <= key:
+                    continue
+            work_groups[wk] = (key, value)
+    for (_, _, name), (key, value) in work_groups.items():
+        w = grouped[key]["work"]
         w[name] = str(decimal(w.get(name, "0")) + decimal(value))
+    if source.get("split_shop_orders") and any(len(owners) > 1 for owners in shop_owners.values()):
+        match = next(number for number, owners in shop_owners.items() if len(owners) > 1)
+        raise DataError(f"1688 오더넘버 {match}이 한 BL의 여러 중판 주문에 있어, 중복 청구 방지를 위해 정산을 보류했습니다.")
     for o in grouped.values():
         if any(len(shop_owners[n]) > 1 for n in o["shop_orders"]):
             o["warnings"].append("같은 1688 오더넘버가 다른 하위 주문에도 있습니다. 무료시간 적용 단위를 확인해 주세요.")

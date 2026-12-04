@@ -10,17 +10,26 @@ test('report routes do not redirect to the same normalized Netlify path',()=>{
     if(status==='301'||status==='302')assert.notEqual(from.replace(/\/$/,''),to.replace(/\/$/,''));
   }
 });
-function run(responses,pathname='/bl-cost/'){
+function run(responses,pathname='/bl-cost/',search='?batch=example'){
   const elements=Object.fromEntries(['prepare-retry','prepare-title','prepare-help','prepare-countdown','prepare-seconds'].map(id=>['#'+id,{hidden:true,textContent:''}]));
   const calls=[],written=[];
   let now=0,nextTimer=1;
   const timers=new Map();
-  const context={document:{querySelector:id=>elements[id],open(){},write:value=>written.push(value),close(){}},location:{pathname,search:'?batch=example'},AbortSignal,
+  const context={document:{querySelector:id=>elements[id],open(){},write:value=>written.push(value),close(){}},location:{pathname,search},AbortSignal,
     Date:{now:()=>now},setInterval:fn=>{const id=nextTimer++;timers.set(id,fn);return id;},clearInterval:id=>timers.delete(id),
     setTimeout:fn=>queueMicrotask(fn),fetch:async(url,options)=>{calls.push({url,options});return responses.shift()||{ok:false,text:async()=>''};}};
   vm.runInNewContext(source,context);
   return {elements,calls,written,timers,advance:ms=>{now+=ms;for(const fn of [...timers.values()])fn();}};
 }
+
+test('the portal forwards all BLs and a selected detail when reopening a shipment',async()=>{
+  const query='?bl=202612030050&bl=202612030048&bl=202612030049&batch=example';
+  const r=run([{ok:true,text:async()=>html}],'/bl-cost/',query);
+  await new Promise(setImmediate);
+  assert.equal(r.calls[0].url,'/bl-cost/app'+query);
+  assert.deepEqual(r.written,[html]);
+  assert.match(fs.readFileSync(__dirname+'/_redirects','utf8'),/^\/bl-cost\/api\/\*\s+https:\/\/bl-cost\.onrender\.com\/bl-cost\/api\/:splat\s+200/m);
+});
 
 test('reports open their own same-origin page through the warm-up screen',async()=>{
   for(const view of ['work-check','dashboard']){
