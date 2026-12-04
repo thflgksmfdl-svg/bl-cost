@@ -68,6 +68,38 @@ test('rabbit motion exists only while its notification is visible',()=>{
   r.run('lookupToast(false)');assert.equal(img.src,undefined);
 });
 
+test('lookup notification stays visible through collection, billing checks and sheet verification',()=>{
+  const r=setup({...saved(),id:'bl-1',state:'queued',progress:260,total:260}),
+    toast=r.element('#lookup-toast'),title=r.element('#lookup-toast strong');
+  r.run('render()');
+  assert.match(title.textContent,/조회.*기다리고/);
+  r.run('state.batch.state="fetching"; state.batch.progress=259; render()');
+  assert.match(r.element('#progress-label').textContent,/259 \/ 260/);
+  assert.equal(r.element('#progress').value,259);
+  r.run('state.batch.progress=260; render()');
+  assert.match(title.textContent,/청구 내역을 확인/);
+  assert.equal(r.element('#progress').value,undefined);
+  r.run('state.batch.state="saving"; render()');
+  assert.match(title.textContent,/공유시트에 반영/);
+  assert.equal(toast.hidden,false);
+  assert.equal(r.timers.length,0);
+  r.run('state.batch.state="saved"; state.batch.settled=true; render(); render()');
+  assert.match(title.textContent,/공유시트 반영이 끝났어요/);
+  assert.equal(r.timers.length,1);
+  r.timers[0]();
+  assert.equal(toast.hidden,true);
+});
+
+test('a failed BL does not dismiss the rabbit while another BL is processing',()=>{
+  const r=setup({id:'failed',state:'error',error:'failed lookup'});
+  r.run(`state.group={batches:[state.batch,{id:'working',bl:'202612030048',state:'fetching',total:260,progress:260}],missing:[]}; renderProgressToast()`);
+  assert.match(r.element('#lookup-toast p').textContent,/BL 202612030048.*260건/);
+  assert.equal(r.timers.length,0);
+  r.run('state.group.batches[1].state="review"; state.group.batches[1].summary={pending:2}; renderProgressToast()');
+  assert.match(r.element('#lookup-toast strong').textContent,/BL 처리가 끝났어요/);
+  assert.match(r.element('#lookup-toast p').textContent,/확인이 필요한 BL 2개/);
+});
+
 test('security failures show the server recovery message instead of a response parsing error',async()=>{
   const r=setup(saved());
   r.run(`fetch=async()=>({ok:false,status:403,redirected:false,json:async()=>({error:"보안 확인에 실패해 요청을 처리하지 못했습니다. 입력한 내용을 보관한 뒤 화면을 새로고침하고 다시 시도해 주세요."})})`);

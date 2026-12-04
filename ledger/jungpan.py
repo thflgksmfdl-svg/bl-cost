@@ -177,12 +177,20 @@ class Jungpan:
         valid = {c["seq"]: c for c in specs}
         children = {c["seq"]: {k:v for k,v in c.items() if k != "manager_memo"}
                     for c in (cached or {}).get("children", []) if c["seq"] in valid}
+        total = len(specs)
+
+        def snapshot():
+            return {"bl": bl, "parent_seq": seq, "products": products,
+                    "children": [children[s["seq"]] for s in specs if s["seq"] in children]}
+
+        if len(children) == total:
+            result = snapshot()
+            checkpoint(result, total, total)
+            return result
         for spec in specs:
-            if spec["seq"] not in children:
-                children[spec["seq"]] = parse_child(self.search(spec["number"]), spec)
-            snapshot = {"bl": bl, "parent_seq": seq, "products": products,
-                        "children": [children[s["seq"]] for s in specs if s["seq"] in children]}
-            checkpoint(snapshot, len(children), len(specs))
+            if spec["seq"] in children:
+                continue
+            children[spec["seq"]] = parse_child(self.search(spec["number"]), spec)
+            checkpoint(snapshot(), len(children), total)
             time.sleep(0.1)
-        return {"bl": bl, "parent_seq": seq, "products": products,
-                "children": [children[s["seq"]] for s in specs]}
+        return snapshot()

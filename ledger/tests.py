@@ -9,7 +9,7 @@ from django.contrib.auth import get_user_model
 from django.test import Client, SimpleTestCase, TestCase
 from django.templatetags.static import static
 from .domain import DataError, ReviewRequired, assemble, calculate, decimal, first_work, packaging, summarize, review_issues, source_fingerprint, invoice_message, fingerprint
-from .jungpan import parse_child, parse_parent, parse_products, tracking_url
+from .jungpan import Jungpan, parse_child, parse_parent, parse_products, tracking_url
 from .models import Batch
 from .sheets import Sheets, build_rows, cell, formula_rows, Formula, BILL, APPROVAL
 
@@ -204,6 +204,37 @@ class DomainTests(SimpleTestCase):
 
 
 class ParserTests(SimpleTestCase):
+    def test_retry_checkpoints_only_new_children_or_one_completed_cache_snapshot(self):
+        raw = source()
+        specs = [{"seq": str(i), "number": f"20261124000{i}"} for i in (1, 2, 3)]
+        children = [{**raw["children"][0], **spec} for spec in specs]
+        for child in children:
+            child.pop("manager_memo", None)
+        for cached, pending, counts in ((children, [], [3]), (children[1:2], [children[0], children[2]], [2, 3])):
+            with (
+                self.subTest(count=len(cached)),
+                Jungpan() as jp,
+                patch.object(jp, "login") as login,
+                patch.object(jp, "search") as search,
+                patch.object(jp, "request"),
+                patch("ledger.jungpan.parse_parent", return_value=(raw["parent_seq"], specs)),
+                patch("ledger.jungpan.parse_products", return_value=raw["products"]),
+                patch("ledger.jungpan.parse_child", side_effect=pending),
+                patch("ledger.jungpan.time.sleep") as sleep,
+            ):
+                checkpoint = MagicMock()
+                cache = {"children": [dict(child, manager_memo="제외") for child in cached] + [{"seq": "old"}]}
+                collected = jp.collect(raw["bl"], checkpoint, cached=cache)
+                login.assert_called_once()
+                self.assertEqual([call.args[0] for call in search.call_args_list],
+                                 [raw["bl"], *(child["number"] for child in pending)])
+                self.assertEqual(sleep.call_count, len(pending))
+                self.assertEqual([call.args[1:] for call in checkpoint.call_args_list], [(count, 3) for count in counts])
+                self.assertEqual(collected, {**raw, "children": children})
+                self.assertEqual(checkpoint.call_args.args[0], collected)
+                if pending:
+                    self.assertEqual(checkpoint.call_args_list[0].args[0]["children"], children[:2])
+
     def test_tracking_link_uses_the_real_search_field_and_escapes_query_values(self):
         for tracking in ("753560928","AB-1234","123&shOrdNo=other"):
             with self.subTest(tracking=tracking):

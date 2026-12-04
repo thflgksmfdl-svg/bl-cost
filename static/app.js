@@ -9,13 +9,68 @@ const activeStates=["queued","fetching","approved","saving"];
 const promptedExchangeMonths=new Set();
 let activeExchangeMonth=null;
 let lookupToastTimer;
+let progressToast=null;
 function lookupToast(show,title="조회 요청을 보냈어요",detail="잠시만 기다려 주세요. 진행 상황은 아래에 표시돼요.",pending=false){
   clearTimeout(lookupToastTimer);
   const toast=$("#lookup-toast"),image=toast.querySelector("img");
-  if(show){const host=$("#review-dialog").open?$("#review-dialog"):$("#manual-dialog").open?$("#manual-dialog"):document.body;if(toast.parentElement!==host)host.append(toast);toast.querySelector("strong").textContent=title;toast.querySelector("p").textContent=detail;if(!image.hasAttribute("src"))image.src=image.dataset.src;}
+  if(show){
+    const host=$("#review-dialog").open?$("#review-dialog"):$("#manual-dialog").open?$("#manual-dialog"):document.body;
+    if(toast.parentElement!==host)host.append(toast);
+    const heading=toast.querySelector("strong"),message=toast.querySelector("p");
+    if(heading.textContent!==title)heading.textContent=title;
+    if(message.textContent!==detail)message.textContent=detail;
+    if(!image.hasAttribute("src"))image.src=image.dataset.src;
+  }
   else image.removeAttribute("src");
   toast.hidden=!show;toast.classList.toggle("is-processing",show&&pending);
   if(show&&!pending)lookupToastTimer=setTimeout(()=>lookupToast(false),4200);
+}
+function lookupProgress(batch){
+  if(batch.state==="queued")return {label:"중판 조회 대기",title:"중판 조회를 기다리고 있어요",detail:"차례가 되면 자동으로 시작해요."};
+  if(batch.state==="fetching"){
+    if(batch.total>0&&batch.progress>=batch.total)return {checking:true,label:"청구 내역 확인 중",title:"청구 내역을 확인하고 있어요",detail:`중판 주문 ${qty(batch.total)}건을 가져왔어요. 중복 주문과 청구 기준을 확인 중이에요.`};
+    const detail=batch.total>0?`중판 주문 ${qty(batch.progress)} / ${qty(batch.total)}건을 가져왔어요.`:"먼저 이 BL에 묶인 주문을 찾고 있어요.";
+    return {label:"중판 조회 중",title:"중판 주문을 가져오고 있어요",detail};
+  }
+  if(["approved","saving"].includes(batch.state))return {label:"공유시트 저장·검산 중",title:"공유시트에 반영하고 있어요",detail:"확정된 청구를 저장하고 금액을 확인 중이에요."};
+  return null;
+}
+function renderProgressToast(){
+  if(state.mutating||state.lookingUp)return;
+  const {batch,group}=state,scope=group||batch?.id;
+  const batches=group?.batches||(batch?[batch]:[]);
+  const active=batches.flatMap(b=>{
+    const phase=lookupProgress(b);
+    return phase?[{...phase,bl:b.bl}]:[];
+  });
+  if(active.length){
+    progressToast={scope,pending:true};
+    if(active.length===1){
+      const {bl,title,detail}=active[0];
+      lookupToast(true,title,group?`BL ${bl} · ${detail}`:detail,true);
+    }else{
+      const steps=[...new Set(active.map(phase=>phase.label))].join(" · ");
+      lookupToast(true,`BL ${active.length}개를 처리하고 있어요`,steps,true);
+    }
+    return;
+  }
+  if(!progressToast||progressToast.scope!==scope){progressToast=null;lookupToast(false);return;}
+  if(!progressToast.pending)return;
+  progressToast.pending=false;
+  if(group){
+    const needsCheck=group.missing.length+batches.filter(b=>b.exchange_month||excludedBatch(b)||b.summary?.pending||b.summary?.held_count).length;
+    lookupToast(true,"BL 처리가 끝났어요",needsCheck?`확인이 필요한 BL ${needsCheck}개의 상태를 봐 주세요.`:"출고 정산 요약에서 결과를 확인하세요.");
+  }else if(batch.exchange_month){
+    lookupToast(true,"환율을 입력해 주세요","중판 조회는 마쳤어요. 환율을 입력하면 정산을 이어갑니다.");
+  }else if(excludedBatch(batch)){
+    lookupToast(true,"처리 내역을 확인해 주세요","공유시트 반영에서 사유와 다시 처리하는 방법을 확인할 수 있어요.");
+  }else if(batch.summary?.pending){
+    lookupToast(true,"추가 비용 결정을 기다리고 있어요",`아래 목록의 ${batch.summary.pending}건을 확인해 주세요.`);
+  }else if(batch.sheet_result?.verified&&batch.summary?.invoice_count){
+    lookupToast(true,"공유시트 반영이 끝났어요",`확정된 청구 ${batch.summary.invoice_count}건을 저장하고 검산했어요.`);
+  }else{
+    lookupToast(true,"조회가 끝났어요",batch.summary?.held_count?"아래 청구 보류 주문을 확인해 주세요.":"아래에서 조회 결과를 확인하세요.");
+  }
 }
 function node(tag,text,cls){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;}
 function notice(text,selector="#notice"){const message=$(selector);message.hidden=!text;message.textContent=text||"";}
@@ -161,7 +216,7 @@ function renderGroup(){
     if(focused===b.id)button.focus({preventScroll:true});
   }
   for(const number of group.missing){const row=node("tr"),status=node("td","저장된 조회 없음 · 청구 제외");status.append(node("p",excludedMessage));row.append(node("th",number),status,node("td","—"));rows.append(row);}
-  if(!waiting&&!state.mutating)lookupToast(false);
+  renderProgressToast();
 }
 function openGroup(bls,result,duplicates=result.duplicate_count||0){
   state.group={bls:[...new Set(bls)],batches:result.batches,missing:result.missing||[],duplicates,collision:result.collision||"",
@@ -203,12 +258,12 @@ function renderHeldOrders(batch){
     item.append(identity(order),reason);list.append(item);
   }
 }
-function renderSheetStatus(batch,{loading,processing,sourceFailed}){
+function renderSheetStatus(batch,{loading,checking,processing,sourceFailed}){
   const summary=batch.summary||{},resolved=resolutionLabel(batch),count=summary.held_count||0;
   const resumePartial=needsPartialRetry(batch);
   let label="반영 대기",help="확정된 청구를 공유시트에 자동으로 반영합니다.";
   if(resolved){label=resolved;help=`${batch.manual_resolution.reason} · ${new Date(batch.manual_resolution.resolved_at).toLocaleString("ko-KR")}`;}
-  else if(loading){label="조회 중";help="조회 후 확정된 청구부터 반영합니다.";}
+  else if(loading){label=checking?"청구 내역 확인 중":"조회 중";help="확정된 청구부터 공유시트에 자동 반영합니다.";}
   else if(processing){label="반영·검산 중";help="확정된 청구를 시트에 저장하고 금액을 확인하고 있습니다.";}
   else if(batch.exchange_month){label="환율 입력 필요";help="환율을 입력하면 정산을 이어갑니다.";}
   else if(resumePartial){label="주문별 재확인 필요";help="정상 주문 다시 확인을 누르면 중복 주문만 보류하고 나머지를 정산합니다.";}
@@ -233,27 +288,30 @@ function renderSheetStatus(batch,{loading,processing,sourceFailed}){
 }
 function render(){
   const b=state.batch;if(!b)return;const s=b.summary||{},loading=["queued","fetching"].includes(b.state),processing=["approved","saving"].includes(b.state);
+  const progress=lookupProgress(b),checking=progress?.checking,loadingLabel=checking?"청구 확인 중":"조회 중";
   const sourceFailed=b.state==="error"&&!b.collected_at,resolved=resolutionLabel(b),held=s.held_count||0;
   $("#empty").hidden=true;$("#batch-content").hidden=false;$("#batch-bl").textContent=`BL ${b.bl}`;
   const batchLabel=b.exchange_month?"환율 입력 필요":needsPartialRetry(b)?"정상 주문 재확인 필요":sourceFailed?"조회 실패 · 청구 제외":b.state==="review"?(b.error?"연결 확인 필요":`추가 비용 ${s.pending||0}건 결정`):b.state==="saved"?(!canCopy()?"시트 반영 확인 필요":!s.invoice_count?"청구 없음":labels.saved):labels[b.state];
-  $("#state").textContent=resolved||(held?`${b.state==="saved"&&s.invoice_count?"정상 청구 완료 · ":""}보류 ${held}건`:batchLabel);$("#state").dataset.state=b.state;
+  $("#state").textContent=resolved||progress?.label||(held?`${b.state==="saved"&&s.invoice_count?"정상 청구 완료 · ":""}보류 ${held}건`:batchLabel);$("#state").dataset.state=b.state;
   $("#batch-partial-link").hidden=!!resolved||!needsPartialRetry(b);
   notice(b.exchange_month?`${b.exchange_month} 환율을 입력하면 조회한 주문으로 정산을 이어갑니다.`:"");notice("","#save-error");
   const exchange=$("#batch-exchange");exchange.hidden=!b.exchange_month;exchange.disabled=state.mutating;exchange.onclick=()=>openExchange(b.exchange_month);
   $("#source-time").textContent=b.collected_at?`중판 조회 ${new Date(b.collected_at).toLocaleString("ko-KR")}`:"";
-  $("#progress-area").hidden=!(loading||processing);$("#progress").max=b.total||1;$("#progress").value=b.progress;
-  $("#progress-label").textContent=loading?`중판 조회 ${b.progress} / ${b.total||"확인 중"}`:"확정된 청구를 시트에 저장·검산하고 있어요.";if(processing)$("#progress").removeAttribute("value");
-  $("#sum-invoices").textContent=loading?"조회 중":sourceFailed||b.exchange_month||resolved?"—":`${s.invoice_count||0}건`;$("#sum-amount").textContent=loading?"조회 중":resolved?"자동 정산 제외":sourceFailed?"이번 청구 제외":b.exchange_month?"환율 입력 필요":b.rules?.version?money(s.invoice_total):"계산 기준 확인";$("#sum-pending").textContent=loading?"조회 중":sourceFailed||b.exchange_month||resolved?"—":`${s.pending||0}건`;
+  $("#progress-area").hidden=!progress;
+  if(b.state==="fetching"&&b.total>0&&!checking){$("#progress").max=b.total;$("#progress").value=b.progress;}
+  else $("#progress").removeAttribute("value");
+  $("#progress-label").textContent=progress?.detail||"";
+  $("#sum-invoices").textContent=loading?loadingLabel:sourceFailed||b.exchange_month||resolved?"—":`${s.invoice_count||0}건`;$("#sum-amount").textContent=loading?loadingLabel:resolved?"자동 정산 제외":sourceFailed?"이번 청구 제외":b.exchange_month?"환율 입력 필요":b.rules?.version?money(s.invoice_total):"계산 기준 확인";$("#sum-pending").textContent=loading?loadingLabel:sourceFailed||b.exchange_month||resolved?"—":`${s.pending||0}건`;
   const pending=b.decisions?.length||0,completed=b.completed_decisions?.length||0;
   $("#decision-section").hidden=!pending&&!completed;$("#decision-count").textContent=pending?`${pending}건 결정 필요`:"모두 결정했어요";$("#decision-help").textContent=pending?"입고오류메시지를 보고 추가로 받을 시간이나 금액을 정하세요. 결정한 내역은 언제든 다시 수정할 수 있습니다.":"추가 비용 결정을 마쳤습니다. 잘못 입력했다면 아래 완료 내역에서 수정하세요.";renderDecisions();renderCompleted();renderInvoices();
   $("#invoice-help").textContent=resolved?"수동으로 마감한 BL입니다. 처리 내역은 아래 공유시트 반영에서 확인하세요.":state.group?.collision?"출고 요약에서 중복 청구를 확인해 주세요.":sourceFailed?"아래 공유시트 반영에서 처리 사유를 확인해 주세요.":b.exchange_month?"환율 적용 후 고객 청구액을 계산합니다.":loading?"조회가 끝나면 확정된 청구부터 자동 반영됩니다.":processing?"시트 저장·검산이 끝나면 청구 문구를 복사할 수 있습니다.":b.error?"저장 문제를 해결한 뒤 청구 문구를 복사해 주세요.":b.invoices.length?"부가세 포함 금액이며 10원 미만은 절사합니다. 시트에 반영된 청구 문구를 기존 결제 링크와 함께 전달하세요.":s.pending?"추가 비용을 결정하면 해당 주문이 여기에 표시되고 시트도 자동 갱신됩니다.":held?"현재 청구할 정상 주문이 없습니다. 아래 보류 주문을 확인해 주세요.":"청구할 금액이 없습니다.";
-  renderHeldOrders(b);renderSheetStatus(b,{loading,processing,sourceFailed});
+  renderHeldOrders(b);renderSheetStatus(b,{loading,checking,processing,sourceFailed});
   renderManual();
   $("#rules-button").disabled=!canEdit();$("#refresh-button").disabled=!!resolved||state.mutating||manualPending()||!["review","saved","error"].includes(b.state);$("#sync-button").disabled=!canEdit();
   $("#lookup-button").disabled=state.mutating||$("#lookup-button").getAttribute("aria-busy")==="true";$("#bl").readOnly=state.mutating;$("#review-save").disabled=!canEdit();$("#review-decline").disabled=!canEdit();$("#close-dialog").disabled=state.mutating;$("#review-dialog .dialog-body").inert=state.mutating;for(const button of document.querySelectorAll("#history-list button"))button.disabled=state.mutating;
   $("#rules-meta").textContent=b.rules?.version?`적용월 ${b.rules.month} / 무료 박스 ${b.rules.free_boxes}개`:"청구규칙을 불러오고 있습니다.";
   const audit=$("#audit-list");audit.replaceChildren();for(const a of b.audit||[])audit.append(node("li",`${new Date(a.created_at).toLocaleString("ko-KR")} / ${a.action}`));
-  if(!state.mutating){if(processing)lookupToast(true,"시트에 자동으로 반영하고 있어요","확정된 청구를 저장하고 금액을 확인하고 있어요.",true);else if(!loading)lookupToast(false);}
+  if(!state.group)renderProgressToast();
 }
 function renderManual(){
   const m=state.batch.manual_lookup||{},status=$("#manual-status"),orders=state.batch.manual_orders||[];
@@ -351,7 +409,8 @@ $("#lookup-form").onsubmit=async e=>{
   const bls=$("#bl").value.split(/\r?\n/).map(line=>line.trim()).filter(Boolean);
   if(!bls.length){help.textContent="조회할 BL 번호를 입력해 주세요.";return;}
   if(bls.length>30){help.textContent="BL은 한 번에 최대 30줄까지 입력할 수 있습니다.";return;}
-  clearTimeout(state.timer);promptedExchangeMonths.clear();++state.detailRequest;state.lookingUp=true;busy(button,true);lookupToast(true);
+  clearTimeout(state.timer);promptedExchangeMonths.clear();++state.detailRequest;state.lookingUp=true;progressToast=null;busy(button,true);
+  lookupToast(true,"조회 요청을 보내고 있어요","잠시 후 중판 조회 진행 상황이 표시돼요.",true);
   help.textContent="중판 조회를 요청하고 있습니다.";
   try{
     if(bls.length===1){
@@ -364,7 +423,7 @@ $("#lookup-form").onsubmit=async e=>{
     }
     await loadHistory();
   }catch(e){lookupToast(false);help.textContent=e.message;}
-  finally{state.lookingUp=false;busy(button,false);if(state.batch)render();schedule();promptForExchange();}
+  finally{state.lookingUp=false;busy(button,false);if(state.batch)render();if(state.group||!state.batch)renderProgressToast();schedule();promptForExchange();}
 };
 $("#exchange-cancel").onclick=()=>$("#exchange-dialog").close();
 $("#exchange-dialog").addEventListener("cancel",event=>{if(state.mutating)event.preventDefault();});
