@@ -5,7 +5,7 @@ from django.db import connection, transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from ledger.domain import DataError, ReviewRequired, assemble, source_fingerprint, summarize
+from ledger.domain import DataError, ReviewRequired, assemble, hold_duplicate, source_fingerprint, summarize
 from ledger.jungpan import Jungpan
 from ledger.models import Audit, Batch, ReportSnapshot
 from ledger.reports import queue_reports, sync_reports
@@ -33,15 +33,15 @@ def process(batch):
         if batch.bulk_lookup:
             source["split_shop_orders"] = True
         orders = assemble(source)
-        shop_orders = {number for order in orders for number in order["shop_orders"]}
         for other in Batch.objects.exclude(pk=batch.pk).only("bl", "orders", "bulk_lookup", "sheet_result").iterator():
             if batch.bulk_lookup or other.bulk_lookup:
-                matching = shop_orders.intersection(number for order in previously_settled_orders(other) for number in order["shop_orders"])
-                if matching:
-                    number = min(matching)
-                    raise DataError(f"1688 오더넘버 {number}은 BL {other.bl}에 이미 있습니다. 중복 청구 방지를 위해 이 BL의 정산을 보류했습니다.")
+                known_numbers = {number for order in previously_settled_orders(other) for number in order["shop_orders"]}
+                for order in orders:
+                    matching = known_numbers.intersection(order["shop_orders"])
+                    if matching:
+                        hold_duplicate(order, other.bl, min(matching))
             else:
-                manually_added = [o for o in other.orders if o.get("manual_added")]
+                manually_added = [o for o in other.orders if o.get("manual_added") and not o.get("billing_hold")]
                 for candidate in orders:
                     if duplicate_order(manually_added, candidate):
                         raise DataError(f"주문 {candidate['jungpan_order']}은 BL {other.bl}에 수동 추가되어 있습니다. 중복 청구를 막기 위해 조회를 보류했습니다.")
@@ -83,8 +83,13 @@ def process(batch):
                 raise ReviewRequired("시트의 청구규칙이 바뀌었습니다. ‘청구규칙 다시 적용’을 눌러 주세요. 중판을 다시 조회할 필요는 없습니다.")
             if not batch.sheet_plan or "held" not in batch.sheet_plan:
                 batch.sheet_plan = client.prepare(batch)
+                updates = {"sheet_plan": batch.sheet_plan}
+                if billing_holds := batch.sheet_plan.get("billing_holds"):
+                    batch.orders = [dict(order, billing_hold=billing_holds[order["id"]]) if order["id"] in billing_holds else order for order in batch.orders]
+                    batch.summary = summarize(batch.orders, batch.rules)
+                    updates.update(orders=batch.orders, summary=batch.summary)
                 with transaction.atomic():
-                    if Batch.objects.filter(pk=batch.pk,revision=batch.revision,state="saving").update(sheet_plan=batch.sheet_plan)!=1:
+                    if Batch.objects.filter(pk=batch.pk,revision=batch.revision,state="saving").update(**updates)!=1:
                         raise ReviewRequired("다른 작업에서 내역이 바뀌었습니다. 최신 내용을 확인한 뒤 다시 동기화해 주세요.")
                     Audit.objects.create(batch=batch,action="자동 반영 준비",detail={"revision":batch.revision,"plan":batch.sheet_plan})
         result = client.save(batch)

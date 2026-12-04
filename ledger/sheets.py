@@ -1,6 +1,8 @@
 import json
 import os
 import re
+from collections import defaultdict
+from copy import copy
 from decimal import Decimal
 
 from django.conf import settings
@@ -9,7 +11,7 @@ from google.oauth2.service_account import Credentials
 from google.auth.exceptions import GoogleAuthError
 from requests.exceptions import RequestException
 
-from .domain import DataError, MissingExchangeRate, ReviewRequired, calculate, decimal, fingerprint, invoice_message, review_issues
+from .domain import DataError, MissingExchangeRate, ReviewRequired, calculate, decimal, fingerprint, hold_duplicate, invoice_message, review_issues
 from .models import MonthlyExchangeRate
 
 BILL = "청구 입력(내가 입력)"
@@ -44,7 +46,7 @@ def build_rows(batch, include_zero=()):
     bills, approvals = [], []
     rules = batch.rules
     for o in batch.orders:
-        if review_issues(o, rules) and not o["reviewed"]:
+        if o.get("billing_hold") or (review_issues(o, rules) and not o["reviewed"]):
             continue
         c = calculate(o, rules)
         if not c["ready"]:
@@ -97,6 +99,12 @@ def formula_rows(batch, plan):
 
 def positions(target):
     return target.get("rows", list(range(target["start"], target["start"] + target.get("count", 1))))
+
+
+def sheet_tokens(row, index):
+    if index >= len(row) or not row[index]:
+        return set()
+    return set(re.split(r"[,\s/]+", str(row[index]).strip())) - {""}
 
 
 class Sheets:
@@ -313,33 +321,43 @@ class Sheets:
         if not headers or fingerprint(headers[0]) != BILL_HEADER_HASH:
             raise DataError("청구 입력의 열 구조가 변경되었습니다. 저장을 중단했습니다.")
         bulk = getattr(batch, "bulk_lookup", False)
-        if bulk and any(len(order["shop_orders"]) > 1 for order in batch.orders):
+        orders = [dict(order) for order in batch.orders]
+        eligible = [order for order in orders if not order.get("billing_hold")]
+        if bulk and any(len(order["shop_orders"]) > 1 for order in eligible):
             raise DataError("1688 오더넘버가 여러 개인 중판 주문의 비용을 확인하기 전까지 저장을 보류했습니다.")
-        bulk_shop_orders = {number for order in batch.orders for number in order["shop_orders"]} if bulk else set()
+        bulk_shop_orders = defaultdict(list)
+        if bulk:
+            for order in eligible:
+                for number in order["shop_orders"]:
+                    bulk_shop_orders[number].append(order)
+        manual_orders = [] if bulk else [order for order in eligible if order.get("manual_added")]
         for i, row in enumerate(columns, 4):
             if not row or str(row[0]) == batch.bl:
                 continue
-            shop_orders = set(re.split(r"[,\s/]+", str(row[2]))) if len(row) > 2 else set()
-            trackings = set(re.split(r"[,\s/]+", str(row[3]))) if len(row) > 3 else set()
-            duplicate_orders = bulk_shop_orders & shop_orders
-            if duplicate_orders:
-                raise DataError(f"1688 오더넘버 {min(duplicate_orders)}은 청구 입력 {i}행의 BL {row[0]}에 이미 있습니다. 중복 청구 방지를 위해 저장을 중단했습니다.")
-            if not bulk and any(o.get("manual_added") and (shop_orders & set(o["shop_orders"]) or trackings & set(o["trackings"])) for o in batch.orders):
-                raise DataError(f"수동 추가 주문이 청구 입력 {i}행의 다른 BL에 이미 있습니다. 중복 청구를 막기 위해 저장을 중단했습니다.")
+            shop_orders = sheet_tokens(row, 2)
+            for number in sorted(shop_orders.intersection(bulk_shop_orders)):
+                for order in bulk_shop_orders[number]:
+                    hold_duplicate(order, str(row[0]), number, i)
+            if manual_orders:
+                trackings = sheet_tokens(row, 3)
+                if any(shop_orders.intersection(order["shop_orders"]) or trackings.intersection(order["trackings"]) for order in manual_orders):
+                    raise DataError(f"수동 추가 주문이 청구 입력 {i}행의 다른 BL에 이미 있습니다. 중복 청구를 막기 위해 저장을 중단했습니다.")
         existing = [i+4 for i,r in enumerate(columns) if r and str(r[0]) == batch.bl]
         snapshots = self.values([f"'{BILL}'!A{r}:AD{r}" for r in existing]) if existing else []
         matches, clear_ids, held = {}, [], []
         for rownum, values in zip(existing, snapshots):
             row = values[0] if values else []
             previous = decimal(row[25] or 0) if len(row)>25 else Decimal(0)
+            tracks = sheet_tokens(row, 4)
+            order_numbers = sheet_tokens(row, 3)
+            candidates = [o for o in orders if tracks and tracks <= set(o["trackings"])]
+            if bulk:
+                candidates = [o for o in candidates if order_numbers == set(o["shop_orders"])]
+            if len(candidates) == 1 and candidates[0].get("billing_hold") and order_numbers == set(candidates[0]["shop_orders"]):
+                continue
             if bulk and previous and not getattr(batch, "sheet_result", {}).get("verified"):
                 raise DataError(f"BL {batch.bl}은 청구 입력 {rownum}행에 이미 정산된 내역이 있어 기존 청구를 보존했습니다.")
-            tracks = set(re.split(r"[,\s/]+", str(row[4]).strip())) if len(row)>4 and row[4] else set()
-            candidates = [o for o in batch.orders if tracks and tracks <= set(o["trackings"])]
-            if bulk:
-                order_numbers = set(re.split(r"[,\s/]+", str(row[3]).strip())) if len(row) > 3 and row[3] else set()
-                candidates = [o for o in candidates if order_numbers == set(o["shop_orders"])]
-            if len(candidates) != 1:
+            if len(candidates) != 1 or candidates[0].get("billing_hold"):
                 if previous:
                     raise DataError(f"청구 입력 {rownum}행의 트래킹을 원본 주문 한 건과 연결하지 못했습니다. 기존 행을 확인해 주세요.")
                 continue
@@ -366,7 +384,9 @@ class Sheets:
             if not headers or headers[0] != APPROVAL_HEADERS:
                 raise DataError("시스템 승인기준 탭의 열 구조를 확인해 주세요.")
             starts[APPROVAL] = max(2,len(keys)+1)
-        data = build_rows(batch, clear_ids)
+        prepared = copy(batch)
+        prepared.orders = orders
+        data = build_rows(prepared, clear_ids)
         order_ids = [r[0].split(":")[-1] for r in data[APPROVAL]]
         bill_rows, next_row, added = [], starts[BILL], []
         for oid in order_ids:
@@ -380,10 +400,13 @@ class Sheets:
                          "grid_rows": props[name]["gridProperties"]["rowCount"]} for name,rows in data.items()}
         targets[BILL]["rows"], targets[BILL]["added_rows"] = bill_rows, added
         before = self.values([f"'{BILL}'!A{r}:AD{r}" for r in existing], formulas=True) if existing else []
-        return {"targets": targets, "order_ids": order_ids, "before": before, "existing_rows": existing,"held":held,
+        plan = {"targets": targets, "order_ids": order_ids, "before": before, "existing_rows": existing,"held":held,
                 "empty":not data[BILL] and not held,
                 "write_key": f"{batch.id}:{getattr(batch,'approved_at',None) or getattr(batch,'revision',0)}",
                 "data_hash": fingerprint({"rows":data,"held":held}), "sheet_id": settings.SHEET_ID, "create_approval": create_approval and bool(data[APPROVAL])}
+        if billing_holds := {order["id"]: order["billing_hold"] for order in orders if order.get("billing_hold")}:
+            plan["billing_holds"] = billing_holds
+        return plan
 
     def save(self, batch):
         if self.marker(batch):

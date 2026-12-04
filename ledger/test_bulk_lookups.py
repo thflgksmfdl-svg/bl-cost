@@ -1,4 +1,5 @@
 import json
+from contextlib import contextmanager
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -6,7 +7,7 @@ from urllib.parse import urlencode
 
 from django.test import SimpleTestCase, TestCase
 
-from .domain import DataError, assemble, calculate, fingerprint, review_issues, summarize
+from .domain import DataError, assemble, calculate, fingerprint, hold_duplicate, invoice_message, review_issues, summarize
 from .management.commands.runworker import process
 from .models import Audit, Batch
 from .sheets import BILL, Sheets, build_rows
@@ -169,14 +170,38 @@ class BulkWorkerTests(TestCase):
             sheets.return_value.save.assert_not_called()
         batch.refresh_from_db()
 
-    def test_exact_cross_bl_match_is_blocked_while_common_tracking_is_not(self):
+    def test_legacy_duplicate_error_can_retry_and_hold_only_the_cross_bl_match(self):
         raw = example(FIRST)
         existing = Batch.objects.create(bl=FIRST, state="saved", source=raw, orders=assemble(raw), rules=RULES)
-        new = Batch.objects.create(bl=SECOND, state="fetching", bulk_lookup=True)
-        with self.assertRaisesMessage(DataError, FIRST):
-            self.collect(new, example(SECOND))
-        self.collect(new, example(SECOND, "3316572771225002999"))
+        current = example(SECOND)
+        unrelated = example(SECOND, "3316572771225002999")
+        unrelated["children"][0].update(seq="different-child", number="202612010099")
+        for product in unrelated["products"]:
+            product.update(child_seq="different-child", unit=f"unrelated-{product['unit']}")
+        current["children"].extend(unrelated["children"])
+        current["products"].extend(unrelated["products"])
+        new = Batch.objects.create(bl=SECOND, state="error", bulk_lookup=True, source=current,
+                                   error="중복 청구 방지를 위해 이 BL의 정산을 보류했습니다.")
+        retried = self.client.post(f"/api/batches/{new.id}/retry/", {"revision": 0}, content_type="application/json")
+        self.assertEqual(retried.status_code, 200)
+        new.refresh_from_db()
+        self.assertEqual(new.state, "queued")
+        new.state = "fetching"
+        new.save(update_fields=["state"])
+        self.collect(new, current)
         self.assertEqual(new.state, "approved")
+        hold, valid = new.orders
+        self.assertEqual(hold["billing_hold"]["bl"], FIRST)
+        self.assertNotIn("billing_hold", valid)
+        self.assertEqual(new.source["products"], current["products"])
+        self.assertEqual(new.summary["work"]["작업시간"], "10")
+        self.assertEqual((new.summary["held_count"], new.summary["invoice_count"], new.summary["invoice_total"]), (1, 1, "16500"))
+        self.assertEqual([row[3] for row in build_rows(new)[BILL]], [valid["shop_orders"][0]])
+        self.assertEqual(invoice_message(hold, new.rules), "")
+        detail = self.client.get(f"/api/batches/{new.id}/").json()
+        self.assertEqual([order["shop_orders"] for order in detail["held_orders"]], [hold["shop_orders"]])
+        self.assertEqual([order["shop_orders"] for order in detail["invoices"]], [valid["shop_orders"]])
+        self.assertFalse(self.client.get(f"{URL}?bl={FIRST}&bl={SECOND}").json()["collision"])
         existing.refresh_from_db()
         self.assertEqual(existing.state, "saved")
         self.assertEqual(existing.orders, assemble(raw))
@@ -187,8 +212,50 @@ class BulkWorkerTests(TestCase):
         Audit.objects.create(batch=old, action="원본 다시 조회", detail={"previous_orders": assemble(raw)})
         Audit.objects.create(batch=old, action="원본 다시 조회", detail={"previous_orders": []})
         new = Batch.objects.create(bl=SECOND, state="fetching")
-        with self.assertRaisesMessage(DataError, FIRST):
-            self.collect(new, example(SECOND))
+        self.collect(new, example(SECOND))
+        self.assertEqual(new.orders[0]["billing_hold"]["bl"], FIRST)
+
+    def test_held_orders_do_not_block_normal_ownership_on_other_bls(self):
+        raw = example(FIRST)
+        old_orders = assemble(raw)
+        hold_duplicate(old_orders[0], THIRD, old_orders[0]["shop_orders"][0])
+        Batch.objects.create(bl=FIRST, state="saved", orders=old_orders, bulk_lookup=True)
+        new = Batch.objects.create(bl=SECOND, state="fetching", bulk_lookup=True)
+        self.collect(new, example(SECOND))
+        self.assertNotIn("billing_hold", new.orders[0])
+
+    def test_sheet_holds_are_persisted_before_save_and_receipt_verification_reuses_plan(self):
+        raw = example(FIRST)
+        orders = assemble(raw)
+        current = Batch.objects.create(bl=FIRST, state="saving", source=raw, orders=orders, rules=RULES,
+                                       summary=summarize(orders, RULES), revision=2)
+        hold_duplicate(orders[0], SECOND, orders[0]["shop_orders"][0], 4)
+        plan = {"write_key": "checked-receipt", "held": [], "billing_holds": {orders[0]["id"]: orders[0]["billing_hold"]}}
+        with patch("ledger.management.commands.runworker.Sheets") as sheets:
+            client = sheets.return_value
+            client.marker.return_value = None
+            client.rules.return_value = RULES
+            client.prepare.return_value = plan
+
+            def verify_state(batch):
+                stored = Batch.objects.get(pk=batch.pk)
+                self.assertEqual(stored.sheet_plan, plan)
+                self.assertEqual(stored.summary["held_count"], 1)
+                self.assertEqual(build_rows(batch)[BILL], [])
+                return {"verified": True}
+
+            client.save.side_effect = verify_state
+            process(current)
+            client.prepare.assert_called_once()
+            current.refresh_from_db()
+            self.assertEqual(current.state, "saved")
+            self.assertEqual(current.sheet_result["invoice_count"], 0)
+            self.assertEqual(current.source, raw)
+            current.state = "saving"
+            current.save(update_fields=["state"])
+            client.marker.return_value = {"metadataValue": "checked-receipt"}
+            process(current)
+            client.prepare.assert_called_once()
 
     def test_cost_cannot_be_guessed_when_product_amounts_do_not_match_the_child_order(self):
         batch = Batch.objects.create(bl=FIRST, state="fetching", bulk_lookup=True)
@@ -217,7 +284,8 @@ class BulkWorkerTests(TestCase):
 
 
 class BulkSheetGuardTests(SimpleTestCase):
-    def prepare(self, orders, rows, verified=False):
+    @contextmanager
+    def sheet(self, orders, rows, verified=False):
         client = object.__new__(Sheets)
         batch = SimpleNamespace(id="test", bl=FIRST, orders=orders, rules=RULES, bulk_lookup=True, sheet_result={"verified": verified})
         meta = {"sheets": [{"properties": {"title": BILL, "sheetId": 1, "gridProperties": {"rowCount": 100}}}]}
@@ -228,16 +296,38 @@ class BulkSheetGuardTests(SimpleTestCase):
             return [[rows[int(r.split("!A")[1].split(":")[0])-4]] for r in ranges]
 
         with patch.object(client, "metadata", return_value=meta), patch.object(client, "values", side_effect=values), patch("ledger.sheets.BILL_HEADER_HASH", fingerprint(["header"])):
+            yield client, batch
+
+    def prepare(self, orders, rows, verified=False):
+        with self.sheet(orders, rows, verified) as (client, batch):
             return client.prepare(batch)
 
-    def test_sheet_only_charge_is_not_overwritten_in_the_same_bl_or_duplicated_across_bls(self):
+    def test_sheet_only_charge_is_not_overwritten_and_conflicted_order_is_held_separately(self):
         orders = assemble(example(FIRST))
         row = build_rows(SimpleNamespace(id="old", bl=FIRST, orders=orders, rules=RULES))[BILL][0]
         with self.assertRaisesMessage(DataError, "이미 정산된 내역"):
             self.prepare(orders, [row])
-        row[1] = SECOND
-        with self.assertRaisesMessage(DataError, SECOND):
-            self.prepare(orders, [row])
+        foreign = list(row)
+        foreign[1] = SECOND
+        unrelated = assemble(example(FIRST, "3316572771225002999"))[0]
+        unrelated["id"] = "unrelated-child"
+        plan = self.prepare([*orders, unrelated], [row, foreign])
+        self.assertEqual(plan["order_ids"], ["unrelated-child"])
+        self.assertEqual(plan["targets"][BILL]["rows"], [6])
+        self.assertEqual(plan["held"], [])
+        self.assertEqual(plan["billing_holds"][orders[0]["id"]]["row"], 5)
+        self.assertNotIn("billing_hold", orders[0])
+        orders[0]["billing_hold"] = plan["billing_holds"][orders[0]["id"]]
+        with self.sheet([*orders, unrelated], [row, foreign]) as (client, batch):
+            self.assertEqual(client.prepare(batch), plan)
+            batch.sheet_plan = plan
+            with patch.object(client, "marker", return_value=None), patch.object(client, "verify", return_value={"verified": True}), patch.object(client, "call") as call:
+                self.assertTrue(client.save(batch)["verified"])
+            _, kwargs = call.call_args
+            sheet_writes = [request["updateCells"] for request in kwargs["json"]["requests"]
+                            if "updateCells" in request and request["updateCells"]["start"]["sheetId"] == 1]
+            self.assertEqual([write["start"]["rowIndex"] for write in sheet_writes], [5, 5])
+            self.assertEqual(sheet_writes[0]["rows"][0]["values"][3]["userEnteredValue"]["stringValue"], unrelated["shop_orders"][0])
 
     def test_verified_rows_with_common_tracking_update_by_exact_order_number(self):
         first = assemble(example(FIRST))[0]

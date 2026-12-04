@@ -341,22 +341,37 @@ def calculate(order, rules):
         return {"ready": False, "error": "계산에 필요한 주문정보·규칙·단가를 확인해 주세요."}
 
 
+def hold_duplicate(order, bl, number, row=None):
+    if order.get("billing_hold"):
+        return
+    source = f"BL {bl}" if row is None else f"공유시트 {row}행의 BL {bl}"
+    hold = {"reason": f"{source}에 1688 오더넘버 {number} 기록이 이미 있어 청구를 보류했습니다. 수동으로 확인해 주세요.",
+            "bl": bl, "order_number": number}
+    if row is not None:
+        hold["row"] = row
+    order["billing_hold"] = hold
+
+
 def summarize(orders, rules):
     totals = {}
     for o in orders:
         for k, v in o["work"].items():
             totals[k] = str(decimal(totals.get(k, 0)) + decimal(v))
-    calcs = [calculate(o, rules) for o in orders]
-    invoices = [c for o,c in zip(orders,calcs) if c["ready"] and decimal(c["total"]) > 0
+    eligible = [o for o in orders if not o.get("billing_hold")]
+    calcs = [calculate(o, rules) for o in eligible]
+    invoices = [c for o,c in zip(eligible,calcs) if c["ready"] and decimal(c["total"]) > 0
                 and (o["reviewed"] or not review_issues(o,rules))]
     return {"orders": len(orders), "products": sum(len(o["products"]) for o in orders), "work": totals,
-            "pending": sum(1 for o in orders if review_issues(o, rules) and not o["reviewed"]),
+            "held_count": len(orders) - len(eligible),
+            "pending": sum(1 for o in eligible if review_issues(o, rules) and not o["reviewed"]),
             "total": str(sum((decimal(c["total"]) for c in calcs if c["ready"]), Decimal("0"))),
             "invoice_count":len(invoices), "invoice_total":str(sum((decimal(c["total"]) for c in invoices),Decimal("0"))),
             "calculation_ready": all(c["ready"] for c in calcs)}
 
 
 def invoice_message(order, rules):
+    if order.get("billing_hold"):
+        return ""
     c = calculate(order,rules)
     if not c["ready"] or not decimal(c["total"]):
         return ""

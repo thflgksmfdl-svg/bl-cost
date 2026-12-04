@@ -28,17 +28,18 @@ def duplicate_order(orders, candidate, *, exact_shop_order=False):
 
 
 def previously_settled_orders(batch):
-    if batch.orders or not batch.sheet_result.get("verified"):
-        return batch.orders
-    # Refresh temporarily clears orders but the verified charges can still exist in Sheets.
-    snapshots = batch.audit_set.filter(action="원본 다시 조회").order_by("-created_at", "-pk").values_list("detail", flat=True)
-    return next((record["previous_orders"] for record in snapshots.iterator() if record.get("previous_orders")), [])
+    orders = batch.orders
+    if not orders and batch.sheet_result.get("verified"):
+        # Refresh temporarily clears orders but the verified charges can still exist in Sheets.
+        snapshots = batch.audit_set.filter(action="원본 다시 조회").order_by("-created_at", "-pk").values_list("detail", flat=True)
+        orders = next((record["previous_orders"] for record in snapshots.iterator() if record.get("previous_orders")), [])
+    return [order for order in orders if not order.get("billing_hold")]
 
 
 def check_owner(candidate, batch):
     for other in Batch.objects.exclude(pk=batch.pk).only("bl", "orders", "bulk_lookup", "sheet_result").iterator():
         exact = batch.bulk_lookup or other.bulk_lookup
-        known_orders = previously_settled_orders(other) if exact else other.orders
+        known_orders = previously_settled_orders(other) if exact else [order for order in other.orders if not order.get("billing_hold")]
         if duplicate_order(known_orders, candidate, exact_shop_order=exact):
             raise DataError(f"이 주문은 BL {other.bl}에서 이미 정산 중입니다. 중복 청구를 막기 위해 추가하지 않았습니다.")
 

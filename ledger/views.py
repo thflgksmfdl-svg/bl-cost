@@ -7,6 +7,7 @@ from decimal import Decimal
 from django.db import transaction
 from django.http import JsonResponse
 from django.shortcuts import redirect, render
+from django.utils import timezone
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_POST, require_http_methods
 from django.views.csrf import csrf_failure as csrf_failure_page
@@ -53,9 +54,15 @@ def batch_month(bl):
 
 def exchange_month(batch):
     month = batch_month(batch.bl)
-    if batch.state in ("review", "error") and batch.orders and batch.collected_at and batch.error == str(MissingExchangeRate(month)):
+    if (not batch.manual_resolution and batch.state in ("review", "error") and batch.orders
+            and batch.collected_at and batch.error == str(MissingExchangeRate(month))):
         return month
     return None
+
+
+def can_resolve_manually(batch):
+    return (not batch.manual_resolution and batch.state in ("error", "review") and bool(batch.error)
+            and not exchange_month(batch) and batch.manual_lookup.get("state") not in ("queued", "fetching"))
 
 
 def serialized(batch, detail=False):
@@ -64,13 +71,17 @@ def serialized(batch, detail=False):
     data = {"id": str(batch.id), "bl": batch.bl, "state": batch.state, "progress": batch.progress,
             "total": batch.total, "summary": batch.summary, "revision": batch.revision, "error": batch.error,
             "settled": bool(settled), "bulk_lookup": batch.bulk_lookup, "exchange_month": exchange_month(batch),
+            "manual_resolution": batch.manual_resolution, "can_resolve_manually": can_resolve_manually(batch),
         "created_at": batch.created_at.isoformat(), "updated_at": batch.updated_at.isoformat(), "manual_lookup": batch.manual_lookup}
     data["collected_at"] = batch.collected_at.isoformat() if batch.collected_at else None
     if batch.orders:
         data["summary"] = summarize(batch.orders, batch.rules)
     if detail:
-        decisions, completed, invoices, manual_orders = [], [], [], []
+        decisions, completed, invoices, manual_orders, held_orders = [], [], [], [], []
         for order in batch.orders:
+            if order.get("billing_hold"):
+                held_orders.append({key: order[key] for key in ("id", "customer", "jungpan_order", "shop_orders", "billing_hold") if key in order})
+                continue
             o = {k:v for k,v in order.items() if k in {"id","customer","jungpan_order","shop_orders","trackings","mode","amount","memo","opp","boxes","cbm","box_volume","cbm_override","extra_hours","extra_amount","reason","free_hours_override","reviewed","manual_added","shared_cost_order","shared_cost_primary","shared_order_count"}}
             issues = review_issues(order, batch.rules)
             c=calculate(order,batch.rules)
@@ -85,7 +96,7 @@ def serialized(batch, detail=False):
             if (not issues or order["reviewed"]) and c["ready"] and decimal(c["total"]) > 0:
                 o["message"]=invoice_message(order,batch.rules)
                 invoices.append(o)
-        data.update(decisions=decisions,completed_decisions=completed,invoices=invoices,manual_orders=manual_orders,sheet_result=batch.sheet_result,
+        data.update(decisions=decisions,completed_decisions=completed,invoices=invoices,manual_orders=manual_orders,held_orders=held_orders,sheet_result=batch.sheet_result,
                     rules={k:v for k,v in batch.rules.items() if k in ("month","version","free_boxes","exchange","exchange_source")},
                     audit=list(batch.audit_set.order_by("-created_at").values("action", "created_at", "actor__username")[:25]))
     return data
@@ -142,7 +153,8 @@ def reports(request):
 @require_http_methods(["GET", "POST"])
 def batches(request):
     if request.method == "GET":
-        return JsonResponse({"batches": [serialized(b) for b in Batch.objects.all()[:100]]})
+        history = Batch.objects.exclude(hidden_from_history=True, state="error")
+        return JsonResponse({"batches": [serialized(b) for b in history[:100]]})
     try:
         data = payload(request)
         bl = validate_bl(data.get("bl", ""))
@@ -152,7 +164,8 @@ def batches(request):
             batch = Batch.objects.select_for_update().get(pk=batch.pk)
             if created:
                 Audit.objects.create(batch=batch, actor=actor, action="조회 요청")
-            elif batch.state == "review" and batch.orders and batch.rules and not batch.error and batch.sheet_result.get("synced_revision") != batch.revision:
+            elif (batch.state == "review" and batch.orders and batch.rules and not batch.error and not batch.manual_resolution
+                  and batch.sheet_result.get("synced_revision") != batch.revision):
                 batch.queue_sync(actor)
                 batch.revision += 1
                 batch.save()
@@ -198,9 +211,11 @@ def bulk_lookups(request):
     order_bl = {}
     collision = ""
     for batch, result in zip(batches, results):
-        if not result["summary"].get("invoice_count"):
+        if batch.manual_resolution or not result["summary"].get("invoice_count"):
             continue
         for order in batch.orders:
+            if order.get("billing_hold"):
+                continue
             calculation = calculate(order, batch.rules)
             if not calculation["ready"] or not decimal(calculation["total"]):
                 continue
@@ -296,6 +311,8 @@ def batch_detail(request, pk):
 
 
 def edited_order(order, changes, require_reason=True):
+    if order.get("billing_hold"):
+        raise DataError("보류된 주문은 청구하거나 수정할 수 없습니다.")
     allowed = {"customer", "mode", "opp", "boxes", "cbm", "extra_hours", "extra_amount", "reason",
                "reviewed", "waive_work", "waive_total", "manual_total", "free_hours_override"}
     if set(changes) - allowed:
@@ -348,6 +365,31 @@ def batch_action(request, pk, action):
             batch = Batch.objects.select_for_update().get(pk=pk)
             if data.get("revision") != batch.revision:
                 return JsonResponse({"error": "다른 직원이 내용을 바꿨습니다. 최신 내용을 불러와 다시 확인해 주세요."}, status=409)
+            if action == "resolve_manually":
+                if not can_resolve_manually(batch):
+                    raise DataError("처리 확인이 필요한 BL만 수동으로 완료할 수 있습니다.")
+                kind = data.get("resolution")
+                if kind not in ("sheet_confirmed", "excluded"):
+                    raise DataError("수동 완료 방법을 선택해 주세요.")
+                reason = data.get("reason")
+                if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 500:
+                    raise DataError("수동으로 확인한 내용을 500자 이내로 적어 주세요.")
+                batch.manual_resolution = {"kind": kind, "reason": reason.strip(), "resolved_at": timezone.now().isoformat()}
+                batch.revision += 1
+                batch.save(update_fields=["manual_resolution", "revision", "updated_at"])
+                Audit.objects.create(batch=batch, actor=actor, action="수동 완료 표시", detail=batch.manual_resolution)
+                return JsonResponse(serialized(batch, True))
+            if action == "reopen_manually":
+                if not batch.manual_resolution:
+                    raise DataError("수동으로 완료한 BL만 다시 열 수 있습니다.")
+                previous = batch.manual_resolution
+                batch.manual_resolution = {}
+                batch.revision += 1
+                batch.save(update_fields=["manual_resolution", "revision", "updated_at"])
+                Audit.objects.create(batch=batch, actor=actor, action="수동 완료 표시 취소", detail=previous)
+                return JsonResponse(serialized(batch, True))
+            if batch.manual_resolution:
+                raise DataError("수동 완료 표시를 되돌린 뒤 다시 시도해 주세요.")
             if batch.manual_lookup.get("state") in ("queued", "fetching"):
                 raise DataError("수동 주문 조회가 진행 중입니다. 완료 후 다시 시도해 주세요.")
             if exchange_month(batch) and action in ("edit", "sync", "approve", "retry"):

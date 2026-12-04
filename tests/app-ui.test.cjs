@@ -149,3 +149,23 @@ test('a shipment with overlapping historical charges keeps receipts and holds in
   r.run('state.group=null');
   assert.equal(r.run('canCopyInvoice()'),true);
 });
+
+test('order-level holds leave the verified normal subtotal and receipt available',()=>{
+  const batch={...saved(),settled:true,summary:{invoice_count:2,invoice_total:'41250',held_count:1}};
+  const r=setup(batch);
+  assert.equal(r.run('groupAmount(state.batch)'),41250n);
+  assert.equal(r.run('canCopyInvoice()'),true);
+  r.run('renderSheetStatus(state.batch,{})');
+  assert.equal(r.element('#sheet-state').textContent,'정상 청구 반영 완료');
+  assert.match(r.element('#approval-help').textContent,/보류 1건.*청구에서 제외/);
+});
+
+test('staff sheet confirmation never becomes an automatic sheet receipt or collectible amount',()=>{
+  const batch={...saved(),summary:{invoice_count:2,invoice_total:'41250'},manual_resolution:{kind:'sheet_confirmed',reason:'행 확인',resolved_at:'2026-12-04T04:00:00Z'}};
+  const r=setup(batch);
+  r.run('renderSheetStatus(state.batch,{})');
+  assert.equal(r.element('#sheet-state').textContent,'시트 반영 수동 확인');
+  assert.equal(r.element('#sheet-receipt').hidden,true);
+  assert.equal(r.run('groupAmount(state.batch)'),null);
+  assert.equal(r.run('canCopyInvoice()'),false);
+});
