@@ -9,7 +9,8 @@ from google.oauth2.service_account import Credentials
 from google.auth.exceptions import GoogleAuthError
 from requests.exceptions import RequestException
 
-from .domain import DataError, ReviewRequired, calculate, decimal, fingerprint, invoice_message, review_issues
+from .domain import DataError, MissingExchangeRate, ReviewRequired, calculate, decimal, fingerprint, invoice_message, review_issues
+from .models import MonthlyExchangeRate
 
 BILL = "청구 입력(내가 입력)"
 APPROVAL = "시스템 승인기준"
@@ -128,12 +129,18 @@ class Sheets:
                            [("valueRenderOption", "FORMULA" if formulas else "FORMATTED_VALUE" if formatted else "UNFORMATTED_VALUE")])
         return [v.get("values", []) for v in result["valueRanges"]]
 
-    def rules(self, month):
+    def rules(self, month, *, fallback_rate=None):
         rule, costs, rates = self.values(["'청구규칙'!A4:C23", "'원가표'!L4:L21", "'월별 환율'!A4:B100"], True)
         get = lambda rows, row, col=0: number(rows[row][col])
         exchange = next((number(r[1]) for r in rates if len(r) > 1 and r[0] == month and r[1] != ""), None)
-        if exchange is None:
-            raise DataError(f"{month}의 적용 환율이 없습니다. 월별 환율 탭에 등록해 주세요.")
+        manual = exchange is None or Decimal(exchange) == 0
+        if manual:
+            rate = MonthlyExchangeRate.objects.filter(pk=month).values_list("rate", flat=True).first()
+            if rate is None:
+                rate = fallback_rate
+            if rate is None:
+                raise MissingExchangeRate(month)
+            exchange = format(rate.normalize(), "f")
         result = {"month": month, "exchange": exchange, "hourly": get(rule, 0, 2), "vat": get(rule, 14, 2),
             "free_boxes": get(rule, 9, 2), "box_cny": get(rule, 10, 2),
             "free_hours": [[number(v) for v in r[:3]] for r in rule[15:20]],
@@ -141,6 +148,8 @@ class Sheets:
                 "cbm_cny": get(costs, 17 if month < "2026-11" else 7), "sticker_cny": get(costs, 10),
                 "sewing_cny": get(costs, 11), "barcode_krw": get(costs, 15)}}
         result["version"] = fingerprint(result)
+        if manual:
+            result["exchange_source"] = "manual"
         if decimal(result["free_boxes"]) != 10:
             raise DataError("시트의 무료 박스 기준이 승인된 10개 규칙과 다릅니다.")
         return result

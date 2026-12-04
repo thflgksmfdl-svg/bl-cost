@@ -15,10 +15,13 @@
       <div class="bulk-amount"><span>전체 청구 합계 <small>VAT 포함</small></span><strong id="bulk-amount"></strong></div>
     </div>
     <table class="bulk-table" aria-label="BL별 정산 내역"><thead><tr><th scope="col">BL 번호</th><th scope="col">처리 상태</th><th scope="col">청구금액</th></tr></thead><tbody id="bulk-rows"></tbody></table>
-    <p id="bulk-note" class="help"></p>
+    <div class="bulk-footer">
+      <p id="bulk-note" class="help"></p>
+      <div class="bulk-next"><button id="bulk-exchange" type="button" class="quiet" hidden>환율 입력</button><button id="bulk-continue" type="button" class="primary" hidden>나머지 BL 정산 보기</button></div>
+    </div>
   </section>
   <div id="batch-content" hidden>
-    <div class="batch-heading"><div><p class="muted">조회한 묶음주문</p><h2 id="batch-bl" tabindex="-1"></h2><p id="source-time" class="help"></p></div><div class="batch-tools"><span id="state" class="badge" role="status"></span><button id="manual-add-button" class="quiet" type="button">＋ 수동 추가건 청구하기</button></div></div>
+    <div class="batch-heading"><div><p class="muted">조회한 묶음주문</p><h2 id="batch-bl" tabindex="-1"></h2><p id="source-time" class="help"></p></div><div class="batch-tools"><span id="state" class="badge" role="status"></span><button id="batch-exchange" class="primary" type="button" hidden>환율 입력</button><button id="manual-add-button" class="quiet" type="button">＋ 수동 추가건 청구하기</button></div></div>
     <div id="notice" class="notice" role="status" hidden></div>
     <div id="progress-area" class="progress-area" hidden><label for="progress" id="progress-label">중판 조회 중</label><progress id="progress" max="1" value="0"></progress></div>
     <dl class="summary"><div><dt>확정된 청구 주문</dt><dd id="sum-invoices">0건</dd></div><div><dt>확정 청구금액 합계</dt><dd id="sum-amount">계산 중</dd></div><div><dt>추가 비용 결정</dt><dd id="sum-pending">0건</dd></div></dl>
@@ -30,6 +33,19 @@
     <details class="audit"><summary>최신 내역·연결 관리</summary><p class="muted">조회 시점의 중판 내역으로 계산합니다. 이후 중판에서 작업이 바뀌었다면 최신 내역을 다시 조회하세요.</p><div class="maintenance-actions"><button id="rules-button" class="quiet" type="button">청구규칙 다시 적용</button><button id="refresh-button" class="quiet" type="button">최신 중판 내역 다시 조회</button><button id="sync-button" class="quiet" type="button">시트 다시 동기화</button></div><p id="rules-meta" class="muted"></p><ul id="audit-list"></ul></details>
   </div></section>
 </main>
+<dialog id="exchange-dialog" aria-labelledby="exchange-title" aria-describedby="exchange-scope">
+  <form id="exchange-form">
+    <header class="dialog-heading"><div><h2 id="exchange-title">월별 환율 입력</h2><p id="exchange-month" class="identifier"></p></div></header>
+    <div class="dialog-body exchange-body">
+      <p id="exchange-scope"></p><p id="exchange-bls" class="help identifier"></p>
+      <label for="exchange-rate">1위안(CNY)당 원화 환율</label>
+      <div class="unit-input"><input id="exchange-rate" name="rate" type="number" inputmode="decimal" min="0" step="any" placeholder="예: 205.50" aria-describedby="exchange-help" required autofocus><span aria-hidden="true">원</span></div>
+      <p id="exchange-help" class="help">입력한 환율은 공유시트에 해당 월 환율이 없을 때 사용합니다.</p>
+      <p id="exchange-error" class="help" role="alert" hidden></p>
+    </div>
+    <footer class="dialog-footer exchange-footer"><button id="exchange-cancel" type="button" class="quiet">나중에 입력</button><button id="exchange-submit" type="submit" class="primary">환율 적용하고 계속</button></footer>
+  </form>
+</dialog>
 <dialog id="review-dialog" aria-labelledby="review-title"><form id="review-form">
   <div class="dialog-heading"><div><h2 id="review-title">추가 비용 결정</h2><p id="review-subtitle"></p><p id="review-order" class="identifier"></p></div><button type="button" class="quiet" id="close-dialog">닫기</button></div>
   <div class="dialog-body"><div class="review-layout">

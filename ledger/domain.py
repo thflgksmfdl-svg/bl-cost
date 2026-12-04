@@ -16,6 +16,11 @@ class ReviewRequired(DataError):
     pass
 
 
+class MissingExchangeRate(DataError):
+    def __init__(self, month):
+        super().__init__(f"{month}의 적용 환율이 없습니다. 월별 환율 탭에 등록해 주세요.")
+
+
 def decimal(value, *, minimum=Decimal("0"), maximum=Decimal("1000000000")):
     try:
         n = Decimal(str(value).replace(",", "").strip())

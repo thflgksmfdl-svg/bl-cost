@@ -64,14 +64,17 @@ label input,label select,label textarea { margin-top:var(--space-xs); }
 .bulk-table .text-button { min-height:44px; text-decoration:underline; text-underline-offset:.2em; color:var(--color-accent-deep); white-space:normal; }
 .bulk-table td p { font-size:var(--text-xs); color:var(--color-muted); overflow-wrap:anywhere; }
 .bulk-table .bulk-error { color:var(--color-error); }
-#bulk-note { margin:0; padding:var(--space-md) var(--space-lg); border-top:1px solid var(--color-rule); }
+.bulk-footer { display:flex; gap:var(--space-md); align-items:center; justify-content:space-between; flex-wrap:wrap; padding:var(--space-md) var(--space-lg); border-top:1px solid var(--color-rule); }
+#bulk-note { flex:1 1 24rem; margin:0; }
+.bulk-next { display:flex; gap:var(--space-xs); flex-wrap:wrap; }
+.bulk-next:not(:has(>button:not([hidden]))) { display:none; }
 @media(max-width:48rem) {
   .lookup-control button { width:100%; }
   .bulk-heading { padding:var(--space-md); }
   .bulk-amount { text-align:left; }
   .bulk-table th,.bulk-table td { padding:var(--space-xs); }
   .bulk-table .text-button { font-size:var(--text-xs); }
-  #bulk-note { padding:var(--space-md); }
+  .bulk-footer { padding:var(--space-md); }
 }
 .empty { padding:var(--space-2xl) var(--space-lg); text-align:center; }
 .empty h2 { max-width:none; margin-bottom:var(--space-md); }
@@ -108,6 +111,14 @@ dialog::backdrop { background:var(--color-backdrop); }
 .dialog-heading>button { align-self:flex-start; flex-shrink:0; }
 .dialog-body { padding:0; min-height:0; overflow-y:auto; }
 .dialog-footer { border-top:1px solid var(--color-rule); }
+#exchange-dialog { width:min(540px,calc(100% - 32px)); }
+#exchange-form { display:flex; flex-direction:column; max-height:calc(100dvh - 48px); }
+.exchange-body { padding:var(--space-lg); }
+#exchange-bls { margin:var(--space-xs) 0 var(--space-lg); }
+#exchange-rate { max-width:none; }
+#exchange-error { color:var(--color-error); }
+.exchange-footer { justify-content:flex-end; }
+.exchange-footer button { white-space:normal; }
 .review-layout { display:grid; grid-template-columns:minmax(0,1fr); }
 .review-context,.review-entry { min-width:0; padding:var(--space-lg); }
 .review-context { background:var(--color-paper-2); }

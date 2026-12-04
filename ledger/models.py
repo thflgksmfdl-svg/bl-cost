@@ -4,6 +4,15 @@ from django.db import models
 from django.utils import timezone
 
 
+class MonthlyExchangeRate(models.Model):
+    month = models.CharField(max_length=7, primary_key=True)
+    rate = models.DecimalField(max_digits=13, decimal_places=6)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "blcost_monthly_exchange_rate"
+
+
 class Batch(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     bl = models.CharField(max_length=12, unique=True)
