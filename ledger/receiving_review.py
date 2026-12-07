@@ -12,7 +12,8 @@ ROUTINE_REQUESTS = {
     "option": r"(?:색상|사이즈|상품옵션|옵션)(?:확인|검수)|检查(?:颜色|规格|尺寸)|核对(?:颜色|规格|尺寸)",
     "origin": (r"(?:원산지표기|원산지)(?:확인|검수)|检查原产地|确认原产地|"
                r"금색스티커(?:의)?원산지(?:문구|표기)(?:가)?(?:흐립니다|흐림)"),
-    "condition": r"(?:파손|오염|상품상태)(?:여부)?(?:확인|검수)|(?:确认|检查|查看)?(?:有无|是否有)?(?:破损|脏污|污渍|划伤)",
+    "condition": (r"(?:파손|오염|상품상태)(?:여부)?(?:확인|검수)|有无赃物|"
+                  r"(?:确认|检查|查看)?(?:有无|是否有)?(?:破损|脏污|污渍|划伤|异物|脏物)"),
 }
 
 
@@ -26,7 +27,8 @@ def count(value):
 def initial_review(order, products=None, photo_count=None):
     expected = order.get("orderQuantity")
     registered = order.get("registeredQuantity")
-    memo = " ".join((order.get("managerMemo", ""), order.get("adminMemo", ""), order.get("warehouseMemo", "")))
+    manager = order.get("managerMemo", "")
+    memo = " ".join(("" if manager.strip() == "J" else manager, order.get("adminMemo", ""), order.get("warehouseMemo", "")))
     combined = bool(order.get("grouped") or re.search(r"수량\s*합[쳐치]|수량\s*합산|합포장|묶음\s*입고|合[并併]入[库庫]", memo, re.I))
     memo_checks = []
     remaining = re.sub(r"[\s,./:·，。；、()（）]+", "", memo)
@@ -36,6 +38,8 @@ def initial_review(order, products=None, photo_count=None):
             memo_checks.append(check)
     if memo_checks:
         remaining = re.sub(r"부탁드립니다|해주세요|바랍니다|请|谢谢", "", remaining)
+    if "condition" in memo_checks and remaining == "详细检查":
+        remaining = ""
     unsupported = remaining not in ("", "-", "없음", "무", "无", "無")
     memo_missing = order.get("memosAvailable") is False
     barcode = bool(re.search(r"바\s*코\s*드|bar\s*code|条[形码碼]|條[形碼码]|贴标|貼標", memo, re.I))

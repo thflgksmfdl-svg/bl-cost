@@ -299,7 +299,7 @@ function reviewSummary(row) {
   }
   verdict.append(line);
   if (reason) verdict.append(el('p', reason));
-  if (kind === 'normal' && data.shippingAvailable === false) verdict.append(el('p', '중판 출고대기 버튼 미확인'));
+  if (kind === 'normal' && data.shippingAvailable === false) verdict.append(el('p', '중판 출고대기 전환 정보 미확인'));
   if (data.reviewedAt) verdict.append(el('small', '저장됨 · ' + time.format(new Date(data.reviewedAt))));
   if (data.shippingState === 'uncertain') {
     const recheck = el('button', '전환 결과 확인');

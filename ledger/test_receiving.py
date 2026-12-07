@@ -123,6 +123,36 @@ class ReceivingTests(TestCase):
             self.assertEqual([p["receivedQuantity"] for p in saved["optionChecks"]], [1, 2])
             self.assertEqual(self.client.post(path + "approve/", {"revision": revision}, content_type="application/json").status_code, 409)
 
+    @patch.dict("os.environ", {"RECEIVING_ALLOWED_NETWORKS": "127.0.0.1/32", "OPENAI_API_KEY": ""})
+    def test_direct_photos_can_clear_a_routine_condition_request(self):
+        path = "/receiving/api/orders/209901010002/"
+        revision = "a" * 64
+        row = {"orderQuantity": 1, "registeredQuantity": 1, "managerMemo": "J",
+               "adminMemo": "详细检查 有无赃物、破损、划伤"}
+        base = initial_review(row)
+        self.assertEqual((base["memoStatus"], base["memoChecks"]), ("pending", ["condition"]))
+        self.assertEqual(initial_review({**row, "adminMemo": "数量检查 拿出5个 详细检查"})["memoStatus"], "manual")
+        details = {"products": [{"tracking": "TEST", "order1688": "9000000000000000003"}],
+                   "jungpanOptions": [{"option": "A", "quantity": 1}], "purchaseOptions": [],
+                   "shipments": {"TEST": {"photos": ["one", "two", "three"]}},
+                   "review": {**base, "shippingAvailable": False}, "_order": "b" * 64, "_evidence": revision}
+        direct = {"version": revision, "unit": "EA", "options": [{"option": "A", "quantity": 1, "photo": 1}],
+                  "originPhoto": 3}
+        with patch("ledger.receiving.load_order", side_effect=lambda *a, **kw: deepcopy(details)):
+            waiting = self.client.post(path + "review/", {"direct": direct}, content_type="application/json").json()["review"]
+            self.assertEqual((waiting["status"], waiting["originStatus"], waiting["memoStatus"]),
+                             ("hold", "confirmed", "manual"))
+            rejected = self.client.post(path + "review/", {"direct": {**direct, "conditionPhotos": [4]}},
+                                        content_type="application/json")
+            self.assertEqual(rejected.status_code, 400)
+            recorded = self.client.post(path + "review/", {"direct": {**direct, "conditionPhotos": [1, 2]}},
+                                        content_type="application/json")
+            self.assertEqual(recorded.status_code, 200)
+            saved = self.client.get(path).json()["review"]
+            self.assertEqual((saved["status"], saved["memoStatus"], saved["evidence"]["condition"]),
+                             ("normal", "confirmed", [1, 2]))
+            self.assertFalse(saved["shippingAvailable"])
+
     def test_complex_order_shows_shipment_evidence_without_allocating_it(self):
         row = {"orderQuantity": 3, "registeredQuantity": 4, "managerMemo": "다른 주문과 수량 합쳐"}
         review = initial_review(row)

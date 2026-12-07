@@ -349,7 +349,7 @@ def order_details(upstream, row, *, analyze=False):
         shipment = next(iter(shipments.values()))
         evidence = analyze_photos(purchase, photo_inputs(upstream, shipment), review["memoChecks"])
         review = assessed_review(review, purchase, evidence, len(shipment["photos"]))
-    review["shippingAvailable"] = bool(action)
+    review["shippingAvailable"] = bool(action and purchase)
     version = order_version(row)
     return {"products": products, "purchaseOptions": purchase, "jungpanOptions": registered_options,
             "shipments": shipments, "review": review,
@@ -373,7 +373,8 @@ def save_inspection(number, details):
         if not created:
             if inspection.shipping_state in {"sending", "uncertain", "sent"}:
                 raise DataError("기존 출고 요청의 중판 상태를 먼저 확인해 주세요.")
-            if defaults["result"].get("source") == "direct" and inspection.result.get("status") == "normal":
+            if (defaults["result"].get("source") == "direct" and inspection.result.get("status") == "normal"
+                    and inspection.result.get("source") != "direct"):
                 raise DataError("이미 정상 판정이 저장된 주문입니다.")
             for key, value in defaults.items():
                 setattr(inspection, key, value)
@@ -421,12 +422,19 @@ def record_direct_review(details, evidence):
     origin_photo = evidence.get("originPhoto")
     if origin_photo is not None and (type(origin_photo) is not int or not 1 <= origin_photo <= len(photos)):
         raise DataError("원산지 표기를 확인한 실사 번호를 확인해 주세요.")
-    reason = "실사에서 직접 확인했습니다. 메모의 추가 요청을 확인해 주세요." if state.get("memoStatus") == "manual" else "실사에서 직접 확인했습니다. 출고 전 담당자 확인이 필요합니다."
+    condition_photos = evidence.get("conditionPhotos")
+    if condition_photos is not None and (
+            "condition" not in state["memoChecks"] or not isinstance(condition_photos, list)
+            or not 1 <= len(condition_photos) <= len(photos)
+            or any(type(photo) is not int or not 1 <= photo <= len(photos) for photo in condition_photos)):
+        raise DataError("상품 상태를 확인한 실사 번호를 확인해 주세요.")
     details["review"] = assessed_review(
-        {**state, "unit": unit, "canReview": False, "reason": reason, "source": "direct"},
+        {**state, "unit": unit, "source": "direct"},
         [{**p, "unit": unit} for p in purchase],
         {"options": [{"index": i, **by_option[p["option"]]} for i, p in enumerate(purchase, 1)],
-         "origin": {"text": "Made in China", "photos": [origin_photo]} if origin_photo else {}},
+         "origin": {"text": "Made in China", "photos": [origin_photo]} if origin_photo else {},
+         "condition": {"ok": True, "photos": condition_photos} if condition_photos else {},
+         "specialReview": not condition_photos},
         len(photos),
     )
 
