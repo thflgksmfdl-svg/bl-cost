@@ -401,18 +401,17 @@ function render() {
     let loading = false;
     details.addEventListener('toggle', async () => {
       if (!details.open || loading) return;
-      if (row.details) {
-        renderEvidence(content, row.details, row.review);
-        return;
-      }
+      const previousDetails = row.details;
+      const previousReview = row.review;
       loading = true;
       content.textContent = '중판 실사와 구매 정보를 불러오는 중입니다.';
       try {
         const data = await request('/receiving/api/orders/' + row.id + '/');
-        if (!row.details) {
+        if (!item.isConnected) return;
+        if (row.details === previousDetails) {
           row.details = data;
           row.photoStatus = data.photoStatus || row.photoStatus;
-          if (data.review && !row.review.shippingNote) row.review = data.review;
+          if (data.review && row.review === previousReview && !row.review.shippingNote) row.review = data.review;
         }
         updateRow(item, row);
         renderEvidence(content, row.details, row.review);
