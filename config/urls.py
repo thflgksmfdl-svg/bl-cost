@@ -6,6 +6,7 @@ from ledger import receiving, views
 urlpatterns = [path("admin/", admin.site.urls), path("health/", views.health),
                path("receiving/", receiving.dashboard),
                path("receiving/ready/", receiving.ready),
+               path("receiving/api/chrome/", receiving.chrome_api),
                path("receiving/api/photos/", receiving.photos_api),
                path("receiving/api/orders/", receiving.orders_api),
                path("receiving/api/orders/<str:number>/", receiving.orders_api),

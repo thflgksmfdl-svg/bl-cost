@@ -215,7 +215,7 @@ async function request(url, method = 'GET', body) {
 
 function statusFor(row) {
   const review = row.review;
-  if (['uncertain', 'sending', 'failed', 'changed'].includes(review.shippingState)) return 'hold';
+  if (['queued', 'uncertain', 'sending', 'failed', 'changed'].includes(review.shippingState)) return 'hold';
   if (row.photoStatus === 'missing') return 'missing';
   if (review.status !== 'pending') return review.status;
   return row.photoStatus === 'available' ? 'pending' : row.photoStatus === 'checking' ? 'checking' : 'unknown';
@@ -223,7 +223,7 @@ function statusFor(row) {
 
 function actionFor(row) {
   const review = row.review;
-  if (['sending', 'uncertain'].includes(review.shippingState) || row.photoStatus === 'missing') return '';
+  if (['queued', 'sending', 'uncertain'].includes(review.shippingState) || row.photoStatus === 'missing') return '';
   if (review.status === 'normal' && review.revision && review.shippingAvailable !== false) return 'approve';
   if (canAnalyze && row.photoStatus === 'available' && (review.canInspectPhotos ?? review.canReview)) return 'inspect';
   return '';
@@ -237,7 +237,9 @@ function reviewEvidence(review) {
     ['옵션 실물', review.optionStatus === 'confirmed' ? '확인' : '미확인', 'options'],
     ['원산지', review.originStatus === 'confirmed' ? '확인' : '미확인', 'origin'],
   ];
-  if (review.memoStatus && review.memoStatus !== 'none') {
+  if (review.memoReference && review.memoStatus !== 'manual') {
+    checks.push(['메모', '참고', 'condition']);
+  } else if (review.memoStatus && review.memoStatus !== 'none') {
     checks.push(['메모 요청', review.memoStatus === 'confirmed' ? '확인' : '확인 필요', 'condition']);
   }
   for (const [name, label, key] of checks) {
@@ -294,12 +296,14 @@ function reviewSummary(row) {
   const line = el('div');
   line.className = 'receiving-verdict-line';
   line.append(badge);
-  if (data.memoStatus === 'confirmed' || (data.memoStatus === 'manual' && kind !== 'missing')) {
+  if (data.memoReference && data.memoStatus !== 'manual') {
+    line.append(el('span', '메모 참고'));
+  } else if (data.memoStatus === 'confirmed' || (data.memoStatus === 'manual' && kind !== 'missing')) {
     line.append(el('span', data.memoStatus === 'confirmed' ? '메모 요청 확인' : '메모 확인 필요'));
   }
   verdict.append(line);
   if (reason) verdict.append(el('p', reason));
-  if (kind === 'normal' && data.shippingAvailable === false) verdict.append(el('p', '중판 출고대기 전환 정보 미확인'));
+  if (kind === 'normal' && data.shippingAvailable === false) verdict.append(el('p', '중판 Chrome 연결 필요'));
   if (data.reviewedAt) verdict.append(el('small', '저장됨 · ' + time.format(new Date(data.reviewedAt))));
   if (data.shippingState === 'uncertain') {
     const recheck = el('button', '전환 결과 확인');
@@ -559,7 +563,14 @@ async function approveOrders(batch, verifyOnly = false) {
     status.textContent = (index + 1) + ' / ' + batch.length + '건 중판 상태를 확인하고 있습니다.';
     selected.delete(row.id);
     try {
-      const data = await request('/receiving/api/orders/' + row.id + '/approve/', 'POST', {revision: row.review.revision, verifyOnly});
+      const path = '/receiving/api/orders/' + row.id + '/approve/';
+      let data = await request(path, 'POST', {revision: row.review.revision, verifyOnly});
+      const deadline = Date.now() + 120000;
+      while (['queued', 'sending'].includes(data.state) && Date.now() < deadline) {
+        status.textContent = data.message;
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        data = await request(path);
+      }
       if (data.state === 'sent') {
         rows = rows.filter(order => order.id !== row.id);
         item.remove();

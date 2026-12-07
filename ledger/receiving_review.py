@@ -15,6 +15,10 @@ ROUTINE_REQUESTS = {
     "condition": (r"(?:파손|오염|상품상태)(?:여부)?(?:확인|검수)|有无赃物|"
                   r"(?:确认|检查|查看)?(?:有无|是否有)?(?:破损|脏污|污渍|划伤|异物|脏物)"),
 }
+SORTING_MEMO = (r"按(?:颜色(?:[和及与]?(?:规格|尺寸))?|规格|尺寸)(?:需要|需)?分[类類](?:[并后再]?详细检查)?|"
+                r"(?:색상(?:과|및)?(?:규격|사이즈)?|규격|사이즈)별로?분류(?:(?:와|및|후)?상세(?:검사|검수))?(?:요청)?")
+SAMPLE_INSPECTION_MEMO = (r"(?:拿出|取出|抽出)[1-9][0-9]*(?:个|件|套)[并后再]?详细检查|"
+                          r"(?:샘플)?[1-9][0-9]*(?:개|세트)(?:꺼내|뽑아)(?:서)?상세(?:검사|검수)(?:요청)?")
 
 
 def count(value):
@@ -28,10 +32,15 @@ def initial_review(order, products=None, photo_count=None):
     expected = order.get("orderQuantity")
     registered = order.get("registeredQuantity")
     manager = order.get("managerMemo", "")
-    memo = " ".join(("" if manager.strip() == "J" else manager, order.get("adminMemo", ""), order.get("warehouseMemo", "")))
+    notes = ("" if manager.strip() == "J" else manager, order.get("adminMemo", ""), order.get("warehouseMemo", ""))
+    memo = " ".join(notes)
     combined = bool(order.get("grouped") or re.search(r"수량\s*합[쳐치]|수량\s*합산|합포장|묶음\s*입고|合[并併]入[库庫]", memo, re.I))
+    manager, admin, warehouse = (re.sub(r"[\s,./:：·，。；、()（）]+", "", note) for note in notes)
+    manager = re.sub(r"(?:요청사항)?(?:\[(?:창고작업|기타)\])?빠른배송요청", "", manager)
+    admin, sorting = re.subn(SORTING_MEMO, "", admin)
+    admin, sample_inspection = re.subn(SAMPLE_INSPECTION_MEMO, "", admin)
     memo_checks = []
-    remaining = re.sub(r"[\s,./:·，。；、()（）]+", "", memo)
+    remaining = manager + admin + warehouse
     for check, pattern in ROUTINE_REQUESTS.items():
         remaining, matched = re.subn(pattern, "", remaining)
         if matched:
@@ -51,7 +60,7 @@ def initial_review(order, products=None, photo_count=None):
         memo_reason = "담당자·관리자 메모를 확인하지 못했습니다."
     elif barcode or re.search(r"라벨|불박|레이저|각인|刻字|로고|logo|"
                    r"색상별\s*분류|按颜色.{0,8}分[类類]|소분|별도\s*포장|재포장|换包装|分装|"
-                   r"고객\s*요청|판매자\s*요청|반품|오배송|출고\s*금지|退货", memo, re.I):
+                   r"고객\s*요청|판매자\s*요청|반품|오배송|출고\s*금지|退货", remaining, re.I):
         memo_reason = "메모에 추가 작업 요청이 있어 사람이 확인해야 합니다."
     elif unsupported:
         memo_reason = "메모의 추가 요청이 반영됐는지 확인해 주세요."
@@ -84,6 +93,7 @@ def initial_review(order, products=None, photo_count=None):
         "orderQuantity": expected, "registeredQuantity": registered,
         "receiptQuantity": None, "shipmentQuantity": None, "combined": combined,
         "memoStatus": memo_status, "memoChecks": memo_checks,
+        "sortingMemo": bool(sorting), "memoReference": bool(sorting or sample_inspection),
         "quantityStatus": "unknown", "optionStatus": "unknown", "originStatus": "unknown",
         "status": "hold" if reason else "pending", "reason": reason or "입고 실사 검수 전입니다.",
         "canReview": not reason, "canInspectPhotos": not (combined or memo_missing or barcode or source_reason),
@@ -156,7 +166,7 @@ def assessed_review(review, products, observation, photo_count):
                 ]))
             if option_mismatch and received == ordered:
                 reason = "총수량은 같지만 옵션별 입고수량이 다릅니다."
-        elif received == ordered and (all_counted or len(products) == 1 or ordered >= 200):
+        elif received == ordered and (all_counted or len(products) == 1 or (ordered >= 200 and not review.get("sortingMemo"))):
             quantity_state = "matched"
 
     condition = record(observation.get("condition"))
@@ -174,6 +184,8 @@ def assessed_review(review, products, observation, photo_count):
         reason = review["reason"]
     elif conflicting or quantity_state == "different":
         pass
+    elif quantity_state == "unknown" and review.get("sortingMemo") and received == ordered:
+        reason = "옵션별 입고수량을 확인해 주세요."
     elif quantity_state == "unknown":
         reason = "실사에서 주문에 해당하는 수량을 확정하지 못했습니다."
     elif not option_ok:

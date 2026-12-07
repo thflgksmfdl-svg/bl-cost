@@ -1,7 +1,6 @@
 from copy import deepcopy
 from unittest.mock import MagicMock, patch
 
-import httpx
 from django.test import Client, TestCase, override_settings
 
 from .domain import DataError
@@ -131,7 +130,6 @@ class ReceivingTests(TestCase):
                "adminMemo": "详细检查 有无赃物、破损、划伤"}
         base = initial_review(row)
         self.assertEqual((base["memoStatus"], base["memoChecks"]), ("pending", ["condition"]))
-        self.assertEqual(initial_review({**row, "adminMemo": "数量检查 拿出5个 详细检查"})["memoStatus"], "manual")
         details = {"products": [{"tracking": "TEST", "order1688": "9000000000000000003"}],
                    "jungpanOptions": [{"option": "A", "quantity": 1}], "purchaseOptions": [],
                    "shipments": {"TEST": {"photos": ["one", "two", "three"]}},
@@ -227,54 +225,125 @@ class ReceivingTests(TestCase):
         checked = assessed_review(routine, products, evidence, 2)
         self.assertEqual((checked["status"], checked["memoStatus"]), ("normal", "confirmed"))
 
-    @patch.dict("os.environ", {"RECEIVING_ALLOWED_NETWORKS": "127.0.0.1/32"})
-    def test_shared_review_and_one_approval_ignore_changed_and_duplicate_submissions(self):
+    def test_sorting_memo_does_not_hold_matching_option_counts(self):
+        from .receiving import record_direct_review
+
+        row = {"orderQuantity": 220, "registeredQuantity": 220,
+               "managerMemo": "요청사항: [창고 작업] 빠른배송 요청 / [기타] 빠른배송 요청",
+               "adminMemo": "数量检查 按颜色、规格需要分类，详细检查"}
+        options = [{"option": "A", "quantity": 100}, {"option": "B", "quantity": 120}]
+        review = initial_review(row)
+        self.assertTrue(review["canReview"])
+        self.assertTrue(initial_review({**row, "adminMemo": "색상·규격별 분류와 상세 검사 요청"})["canReview"])
+        self.assertEqual(initial_review({**row, "adminMemo": row["adminMemo"] + " 条码贴标"})["status"], "hold")
+        self.assertEqual(initial_review({**row, "adminMemo": row["adminMemo"] + " 拿出5个"})["status"], "hold")
+        evidence = {"total": {"quantity": 220, "complete": True, "photos": [1]},
+                    "options": [{"index": 1, "visible": True, "photos": [1]}, {"index": 2, "visible": True, "photos": [2]}],
+                    "origin": {"text": "Made in China", "photos": [3]}, "specialReview": False}
+        self.assertEqual(assessed_review(review, options, evidence, 3)["status"], "hold")
+
+        details = {"review": review, "products": [{"tracking": "TEST", "order1688": "9000000000000000003"}],
+                   "purchaseOptions": [], "jungpanOptions": options, "shipments": {"TEST": {"photos": ["a", "b", "c"]}}}
+        direct = {"unit": "EA", "options": [{"option": "A", "quantity": 100, "photo": 1},
+                                           {"option": "B", "quantity": 120, "photo": 2}], "originPhoto": 3}
+        record_direct_review(details, direct)
+        self.assertEqual((details["review"]["status"], details["review"]["sortingMemo"]), ("normal", True))
+        details["review"] = review
+        direct["options"][0]["quantity"], direct["options"][1]["quantity"] = 120, 100
+        record_direct_review(details, direct)
+        self.assertEqual((details["review"]["status"], details["review"]["quantityStatus"]), ("hold", "different"))
+
+    def test_sample_inspection_memo_does_not_require_proof_of_the_sample(self):
+        from .receiving import record_direct_review
+
+        row = {"orderQuantity": 20, "registeredQuantity": 20, "adminMemo": "数量检查 拿出5个 详细检查"}
+        review = initial_review(row)
+        self.assertEqual((review["canReview"], review["memoReference"]), (True, True))
+        self.assertEqual(initial_review({**row, "adminMemo": row["adminMemo"] + " 贴条码"})["status"], "hold")
+        details = {"review": review, "products": [{"tracking": "TEST", "order1688": "9000000000000000003"}],
+                   "purchaseOptions": [], "jungpanOptions": [{"option": "A", "quantity": 20}],
+                   "shipments": {"TEST": {"photos": ["quantity", "origin"]}}}
+        direct = {"unit": "EA", "options": [{"option": "A", "quantity": 20, "photo": 1}]}
+        record_direct_review(details, direct)
+        self.assertEqual(details["review"]["status"], "hold")
+        details["review"] = review
+        record_direct_review(details, {**direct, "originPhoto": 2})
+        self.assertEqual((details["review"]["status"], details["review"]["receiptQuantity"]), ("normal", 20))
+
+    def test_existing_direct_memo_hold_uses_its_verified_option_counts(self):
+        from .models import ReceivingInspection
+        from .receiving import current_review
+
+        saved = {"status": "hold", "source": "direct", "memoStatus": "manual", "quantityStatus": "matched", "receiptQuantity": 3,
+                 "optionStatus": "confirmed", "originStatus": "confirmed",
+                 "optionChecks": [{"receivedQuantity": 1, "visible": True, "photos": [1]},
+                                  {"receivedQuantity": 2, "visible": True, "photos": [2]}]}
+        for i, note in enumerate(("数量检查 按颜色 规格 需要分类 详细检查", "数量检查 拿出5个 详细检查"), 3):
+            with self.subTest(note=note):
+                base = initial_review({"orderQuantity": 3, "adminMemo": note})
+                inspection = ReceivingInspection.objects.create(order_id=f"20990101{i:04}", order_version="b" * 64,
+                                                                 evidence_version="a" * 64, result=saved)
+                self.assertEqual(current_review(base, inspection, "b" * 64, "c" * 64)["status"], base["status"])
+                self.assertEqual(current_review(base, inspection, "b" * 64, "a" * 64)["status"], "normal")
+                inspection.refresh_from_db()
+                self.assertEqual((inspection.result["status"], inspection.shipping_state), ("normal", ""))
+
+    @patch.dict("os.environ", {"RECEIVING_ALLOWED_NETWORKS": "127.0.0.1/32", "RECEIVING_CHROME_TOKEN": "a" * 48})
+    def test_one_staff_approval_can_be_claimed_once_and_requires_waiting_confirmation(self):
         from .models import ReceivingInspection
         from .receiving import order_version, public_review
 
-        number = "202612070001"
+        number = "209901010001"
         row = {"id": number, "seq": "73", "orderQuantity": 2, "registeredQuantity": 2}
         version = order_version(row)
-        check = ReceivingInspection.objects.create(order_id=number, order_version=version, evidence_version="a" * 64,
-                                                   result={"status": "normal", "receiptQuantity": 2})
+        revision = "a" * 64
+        check = ReceivingInspection.objects.create(order_id=number, order_version=version, evidence_version=revision,
+                                                   result={"status": "normal", "receiptQuantity": 2, "source": "direct"})
         shared = public_review(check, version)
         self.assertEqual(shared["receiptQuantity"], 2)
         self.assertIsNone(public_review(check, order_version({**row, "managerMemo": "바코드 부착"})))
         path = f"/receiving/api/orders/{number}/approve/"
-        with patch("ledger.receiving.dispatch_receiving", return_value=("sent", "출고대기 전환을 확인했습니다.")) as dispatch:
-            self.assertEqual(self.client.post(path, {"revision": "b" * 64}, content_type="application/json").status_code, 409)
-            self.assertEqual(self.client.post(path, {"revision": "a" * 64}, content_type="application/json").json()["state"], "sent")
-            self.assertEqual(self.client.post(path, {"revision": "a" * 64}, content_type="application/json").json()["state"], "sent")
-            dispatch.assert_called_once()
-
-        check.shipping_state = ""
-        check.save()
-        with patch("ledger.receiving.dispatch_receiving", return_value=("uncertain", "상태를 확인해 주세요.")) as dispatch:
-            self.client.post(path, {"revision": "a" * 64, "verifyOnly": True}, content_type="application/json")
-            dispatch.assert_called_once_with(number, "a" * 64, check_only=True)
-
-    def test_exact_release_button_checks_current_evidence_before_one_write(self):
-        from .jungpan import soup
-        from .receiving import dispatch_receiving, shipping_fields
-
-        html = '<button class="btnSend_73" onclick=\'fncSend_M(73,1,"N","Y");\'>출고확인요청(출고대기)</button>'
-        fields = shipping_fields(soup(html), "73")
-        self.assertEqual(fields, {"ORD_SEQ": "73", "WAY_CD": "1", "mixtype": "N", "sKind": "Y"})
-        self.assertIsNone(shipping_fields(soup(html.replace("출고대기", "작업완료")), "73"))
-        self.assertIsNone(shipping_fields(soup(html.replace('"Y"', '"R"')), "73"))
-        number = "202612070001"
+        worker = "/receiving/api/chrome/"
+        auth = {"HTTP_AUTHORIZATION": "Bearer " + "a" * 48, "content_type": "application/json"}
         with patch("ledger.receiving.Jungpan") as connection, patch("ledger.receiving.scoped_orders") as read, patch(
-            "ledger.receiving.order_details", return_value={"_evidence": "fresh", "purchaseOptions": [{}],
-                                                             "review": {"canReview": True}, "_action": fields}
+            "ledger.receiving.order_details", return_value={"_evidence": revision, "purchaseOptions": [],
+                                                             "jungpanOptions": [{"option": "A"}], "review": {"canReview": True}}
         ):
             upstream = connection.return_value.__enter__.return_value
-            read.side_effect = [[], [{"action": fields, "url": "https://www.jungpan.com/"}]]
-            self.assertEqual(dispatch_receiving(number, "old", check_only=False)[0], "changed")
+            self.assertEqual(self.client.post(path, {"revision": "b" * 64}, content_type="application/json").status_code, 409)
+            self.assertEqual(self.client.post(path, {"revision": revision}, content_type="application/json").json()["state"], "queued")
+            read.assert_not_called()
+            self.assertEqual(self.client.post(worker, {"action": "claim"}, content_type="application/json").status_code, 403)
+            read.side_effect = [[], [row], [], [row]]
+            job = self.client.post(worker, {"action": "claim"}, **auth).json()["job"]
+            self.assertEqual((job["id"], job["seq"]), (number, "73"))
+            self.assertIsNone(self.client.post(worker, {"action": "claim"}, **auth).json()["job"])
+            complete = {"action": "complete", "id": number, "claim": job["claim"], "outcome": "done"}
+            self.assertEqual(self.client.post(worker, {**complete, "claim": "stale"}, **auth).status_code, 409)
+            self.assertEqual(self.client.post(worker, complete, **auth).json()["state"], "uncertain")
+            self.assertEqual(self.client.get(path).json()["state"], "uncertain")
+            read.side_effect = [[row]]
+            self.assertEqual(self.client.post(path, {"revision": revision, "verifyOnly": True},
+                                              content_type="application/json").json()["state"], "sent")
+            self.assertEqual(self.client.post(path, {"revision": revision}, content_type="application/json").json()["state"], "sent")
             upstream.client.post.assert_not_called()
-            read.side_effect = [[], [{"action": fields, "url": "https://www.jungpan.com/"}], [{"id": number}]]
-            upstream.client.post.side_effect = httpx.ReadTimeout("test lost response")
-            self.assertEqual(dispatch_receiving(number, "fresh", check_only=False)[0], "sent")
-            upstream.client.post.assert_called_once()
+
+    @patch.dict("os.environ", {"RECEIVING_ALLOWED_NETWORKS": "127.0.0.1/32", "RECEIVING_CHROME_TOKEN": "a" * 48})
+    def test_browser_job_is_not_issued_after_order_evidence_changes(self):
+        from .models import ReceivingInspection
+        number = "209901010002"
+        row = {"id": number, "seq": "73"}
+        check = ReceivingInspection.objects.create(order_id=number, order_version="b" * 64, evidence_version="a" * 64,
+                                                   shipping_state="queued", result={"status": "normal"})
+        with patch("ledger.receiving.Jungpan"), patch("ledger.receiving.scoped_orders", side_effect=[[], [row]]), patch(
+            "ledger.receiving.order_details", return_value={"_evidence": "changed", "purchaseOptions": [{}],
+                                                             "review": {"canReview": True}}
+        ):
+            result = self.client.post("/receiving/api/chrome/", {"action": "claim"}, content_type="application/json",
+                                      HTTP_AUTHORIZATION="Bearer " + "a" * 48).json()
+        self.assertIsNone(result["job"])
+        check.refresh_from_db()
+        self.assertEqual(check.shipping_state, "changed")
 
     def test_photo_state_reports_missing_only_after_product_details_are_read(self):
         from .receiving import photo_state
