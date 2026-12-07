@@ -1,21 +1,35 @@
+import base64
+import hmac
+import json
 import os
 import re
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from ipaddress import ip_address, ip_network
 from urllib.parse import urlencode, urljoin, urlsplit
 
+import httpx
 from django.conf import settings
+from django.core.cache import cache
+from django.db import transaction
 from django.http import JsonResponse
 from django.shortcuts import render
+from django.utils import timezone
 from django.views.decorators.cache import never_cache
-from django.views.decorators.http import require_GET
+from django.views.decorators.csrf import ensure_csrf_cookie
+from django.views.decorators.http import require_GET, require_POST
 
-from .domain import DataError
+from .domain import DataError, fingerprint
 from .jungpan import BASE, LIST, Jungpan, soup
+from .models import ReceivingInspection
+from .receiving_review import analyze_photos, assessed_review, count, initial_review, vision_available
 
 FILTER = {"shStatusCd": "6", "shSendType": "N", "shWareTypeCd": "1", "shPageSize": "500",
           "shBeginDay": "2020-01-01", "shEndDay": "2099-12-31"}
-ALIBABA_IMAGES = {"cbu01.alicdn.com", "cbu02.alicdn.com"}
+ALIBABA_IMAGES = {"cbu01.alicdn.com", "cbu02.alicdn.com", "img.alicdn.com"}
+PRODUCT_PATH = "/Admin/1688/Order_Pro_V_Data.asp"
+SHIPPING_PATH = "/Admin/1688/action/Order_Send_M.asp"
 
 
 def field(row, name):
@@ -25,17 +39,23 @@ def field(row, name):
     return element.get("value", element.get_text()).strip() if element else ""
 
 
-def parse_orders(html, order_id=None):
+def parse_orders(html, order_id=None, *, send_type="N"):
     doc = soup(html)
     form = doc.select_one('form[name="frmSearch"]')
-    if any(field(form, key) != FILTER[key] for key in ("shStatusCd", "shSendType", "shWareTypeCd")):
+    if field(form, "shSendType") != send_type or any(field(form, key) != FILTER[key] for key in ("shStatusCd", "shWareTypeCd")):
         raise DataError("중판 입고완료 · 지정 배송지 조건을 확인하지 못했습니다.")
     # shortcut: one upstream page covers up to 500 orders, add paging if the warehouse exceeds it
     if doc.select_one(".pagination .next:not(.disabled)"):
         raise DataError("조회할 입고 주문이 한 페이지를 넘었습니다. 관리자에게 문의해 주세요.")
+    table = doc.select_one("#orderTable")
+    if not table:
+        raise DataError("중판 입고 목록을 찾지 못했습니다.")
+    headers = table.select("thead th")
+    qty_index = next((i for i, th in enumerate(headers)
+                      if "".join(th.get_text().split()).startswith("수량/실제수량")), None)
     orders = []
     seen = set()
-    for row in doc.select("#orderTable tr.TopLine"):
+    for row in table.select("tr.TopLine"):
         cells = row.find_all("td", recursive=False)
         if len(cells) < 8 or not cells[1].span:
             raise DataError("중판 입고 목록 형식이 변경되었습니다.")
@@ -51,14 +71,43 @@ def parse_orders(html, order_id=None):
         if number in seen:
             raise DataError("중판 주문 목록에 중복이 있습니다. 다시 조회해 주세요.")
         seen.add(number)
-        recipient = " ".join(" ".join(t.strip() for t in cells[4].find_all(string=True, recursive=False)).split())
         memo = row.find_next_sibling("tr")
+        admin_memo = field(memo, "AdmMemo")
+        if send_type == "N" and re.search(r"条\s*码", admin_memo):
+            continue
+        recipient = " ".join(" ".join(t.strip() for t in cells[4].find_all(string=True, recursive=False)).split())
+        quantities = next(cells[qty_index].stripped_strings, "").split("/") if qty_index is not None and qty_index < len(cells) else []
+        ordered, registered = [count(n) for n in quantities] if len(quantities) == 2 else (None, None)
         orders.append({
             "id": number, "seq": seq, "recipient": recipient,
-            "managerMemo": field(memo, "MgrMemo"), "adminMemo": field(memo, "AdmMemo"),
+            "managerMemo": field(memo, "MgrMemo"), "adminMemo": admin_memo,
+            "warehouseMemo": field(memo, "WareErrMemo"),
+            "memosAvailable": bool(memo and memo.select_one('[name="MgrMemo"]') and memo.select_one('[name="AdmMemo"]')),
+            "grouped": "묶인주문" in "".join(cells[2].get_text().split()),
+            "orderQuantity": ordered, "registeredQuantity": registered,
             "url": BASE + LIST + "&" + urlencode({**FILTER, "shOrdNo": number}),
+            "action": shipping_fields(table, seq) if order_id and send_type == "N" else None,
         })
     return orders
+
+
+def shipping_fields(table, seq):
+    controls = [button for button in table.select(f"button.btnSend_{seq}")
+                if button.get_text(strip=True) == "출고확인요청(출고대기)"]
+    if len(controls) != 1 or controls[0].has_attr("disabled"):
+        return None
+    handler = controls[0].get("onclick", "")
+    match = re.fullmatch(r'''\s*fncSend_M\(\s*['"]?(\d+)['"]?\s*,\s*['"]?(\d+)['"]?\s*,\s*['"]N['"]\s*,\s*['"]Y['"]\s*\)\s*;?\s*''', handler)
+    if match and match[1] == seq:
+        return {"ORD_SEQ": seq, "WAY_CD": match[2], "mixtype": "N", "sKind": "Y"}
+    return None
+
+
+def scoped_orders(upstream, number=None, *, send_type="N"):
+    params = {**FILTER, "shSendType": send_type}
+    if number:
+        params["shOrdNo"] = number
+    return parse_orders(upstream.request("GET", LIST + "&" + urlencode(params)), number, send_type=send_type)
 
 
 def image_url(value, hosts, path_prefix="/"):
@@ -75,6 +124,42 @@ def image_url(value, hosts, path_prefix="/"):
     return ""
 
 
+def purchase_credentials():
+    key, secret, token = (os.getenv(name, "").strip() for name in
+                          ("ALIBABA_1688_APP_KEY", "ALIBABA_1688_APP_SECRET", "ALIBABA_1688_MAIN_ACCESS_TOKEN"))
+    return (key, secret, token) if re.fullmatch(r"[0-9]+", key) and secret and token else None
+
+
+def purchase_options(number, credentials):
+    key, secret, token = credentials
+    path = "param2/1/com.alibaba.trade/alibaba.trade.get.buyerView/" + key
+    payload = {"access_token": token, "webSite": "1688", "orderId": number}
+    message = path + "".join(name + value for name, value in sorted(payload.items()))
+    signature = hmac.digest(secret.encode(), message.encode(), "sha1").hex().upper()
+    try:
+        response = httpx.post("https://gw.open.1688.com/openapi/" + path, data=payload,
+                              params={"_aop_signature": signature}, timeout=12)
+        response.raise_for_status()
+        result = response.json()
+        order = result.get("result", result)
+        if result.get("success") is False or str(order["baseInfo"]["idOfStr"]) != number:
+            return []
+        options = []
+        for item in order["productItems"]:
+            quantity = count(re.sub(r"\.0+$", "", str(item.get("quantity"))))
+            option = " / ".join(sku["value"] for sku in item.get("skuInfos") or [] if sku.get("value"))
+            unit = item.get("unit")
+            if not quantity or not isinstance(unit, str) or not unit.strip():
+                return []
+            images = item.get("productImgUrl") or []
+            image = next((url for src in reversed(images) if (url := image_url(src, ALIBABA_IMAGES))), "")
+            options.append({"option": (option or item.get("name") or "")[:300], "quantity": quantity,
+                            "unit": unit.strip(), "reference": image})
+        return options
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+
+
 def parse_products(html):
     products = []
     for element in soup(html).select('input[name="chkPRO"]'):
@@ -84,7 +169,6 @@ def parse_products(html):
             raise DataError("중판 상품 목록 형식이 변경되었습니다.")
         order1688 = field(row, "sOrdValue")
         tracking = field(row, "frgValue")
-        descriptions = [text.strip() for text in cells[2].find_all(string=True, recursive=False) if text.strip()]
         image = row.select_one('img[src]')
         original = image.find_parent("a", href=True) if image else None
         reference = image_url(original["href"], ALIBABA_IMAGES) if original else ""
@@ -93,7 +177,7 @@ def parse_products(html):
         products.append({
             "order1688": order1688 if re.fullmatch(r"\d{10,24}", order1688) else "",
             "tracking": tracking if re.fullmatch(r"[A-Z0-9-]+", tracking, re.I) else "",
-            "option": " · ".join(descriptions[1:]),
+            "option": cells[6].get_text(" · ", strip=True),
             "quantity": cells[8].get_text(" ", strip=True),
             "reference": reference,
             "hasPhotos": any(b.get_text(strip=True) == "실사보기" for b in row.select("button")),
@@ -117,33 +201,201 @@ def parse_photos(html, tracking):
     return urls[1:]
 
 
+def order_version(row):
+    return fingerprint({key: row.get(key) for key in (
+        "id", "seq", "recipient", "orderQuantity", "registeredQuantity", "managerMemo", "adminMemo",
+        "warehouseMemo", "memosAvailable", "grouped",
+    )})
+
+
+def public_review(inspection, version, evidence_version=None):
+    if not inspection:
+        return None
+    if inspection.order_version != version or (evidence_version and inspection.evidence_version != evidence_version):
+        return None
+    record = {**inspection.result, "reviewedAt": inspection.reviewed_at.isoformat(),
+              "revision": inspection.evidence_version, "shippingState": inspection.shipping_state,
+              "shippingNote": inspection.shipping_note}
+    if inspection.shipping_state == "sending" and inspection.updated_at < timezone.now() - timedelta(minutes=2):
+        record.update(shippingState="uncertain", shippingNote="중판에서 전환 결과를 다시 확인해 주세요.")
+    if inspection.shipping_state == "changed":
+        record.update(status="hold", reason=inspection.shipping_note, canReview=True, canInspectPhotos=True)
+    elif inspection.shipping_state == "sent":
+        record.update(status="hold", reason="중판 입고 목록에 다시 표시됐습니다. 현재 출고 상태를 확인해 주세요.",
+                      canReview=False, canInspectPhotos=False)
+    return record
+
+
+def current_review(row_review, inspection, version, evidence_version=None):
+    shared = public_review(inspection, version, evidence_version)
+    if shared:
+        if "shippingAvailable" in row_review:
+            shared["shippingAvailable"] = row_review["shippingAvailable"]
+        return shared
+    if inspection and inspection.shipping_state in {"sending", "uncertain", "sent"}:
+        old = public_review(inspection, inspection.order_version)
+        return {**row_review, "status": "hold", "canReview": False, "canInspectPhotos": False, "revision": old["revision"],
+                "shippingState": old["shippingState"], "shippingNote": old["shippingNote"]}
+    return row_review
+
+
 def load_orders():
     with Jungpan() as upstream:
         upstream.login()
-        orders = parse_orders(upstream.request("GET", LIST + "&" + urlencode(FILTER)))
+        orders = scoped_orders(upstream)
     counts = Counter(row["recipient"] for row in orders if row["recipient"])
-    return [{"id": row["id"], "recipient": row["recipient"], "url": row["url"],
-             "sameName": counts[row["recipient"]]} for row in orders]
+    saved = ReceivingInspection.objects.in_bulk(row["id"] for row in orders)
+    return [{"id": row["id"], "recipient": row["recipient"], "url": row["url"], "sameName": counts[row["recipient"]],
+             "review": current_review(initial_review(row), saved.get(row["id"]), order_version(row))}
+            for row in orders]
 
 
-def load_order(number):
+def photo_state(upstream, row):
+    key = "receiving-photos:" + order_version(row)
+    status = cache.get(key)
+    if status:
+        return status
+    try:
+        products = parse_products(upstream.request("POST", PRODUCT_PATH, data={"ORD_SEQ": row["seq"]}))
+    except DataError:
+        return "unknown"
+    if not products:
+        return "unknown"
+    status = "available" if any(p["hasPhotos"] for p in products) else "missing"
+    cache.set(key, status, 45)
+    return status
+
+
+def photo_inputs(upstream, shipment):
+    images = []
+    remaining = 12_000_000
+    for url in shipment["photos"]:
+        try:
+            with upstream.client.stream("GET", url, timeout=12, headers={"Referer": shipment["url"]}) as response:
+                response.raise_for_status()
+                kind = response.headers.get("content-type", "").split(";")[0].lower()
+                if kind not in {"image/jpeg", "image/png", "image/webp"}:
+                    raise DataError("입고 실사의 이미지 형식을 확인하지 못했습니다.")
+                content = bytearray()
+                for chunk in response.iter_bytes():
+                    remaining -= len(chunk)
+                    if remaining < 0:
+                        raise DataError("입고 실사 용량이 커서 사람 검수가 필요합니다.")
+                    content.extend(chunk)
+                if not content:
+                    raise DataError("입고 실사를 불러오지 못했습니다.")
+        except httpx.HTTPError:
+            raise DataError("입고 실사를 불러오지 못했습니다. 중판 실사를 확인해 주세요.") from None
+        images.append("data:" + kind + ";base64," + base64.b64encode(content).decode("ascii"))
+    return images
+
+
+def order_details(upstream, row, *, analyze=False):
+    product_html = upstream.request("POST", PRODUCT_PATH, data={"ORD_SEQ": row["seq"]})
+    products = parse_products(product_html)
+    action = row["action"] or shipping_fields(soup(product_html), row["seq"])
+    shipments = {}
+    for product in products:
+        tracking = product["tracking"]
+        if tracking and product["hasPhotos"] and tracking not in shipments:
+            params = {"sOrdSeq": row["seq"], "sOrdNo": "", "sFrgIvcNo": tracking}
+            path = "/Admin/1688/Shoot_v.asp?" + urlencode(params)
+            shipments[tracking] = {"photos": parse_photos(upstream.request("GET", path), tracking), "url": BASE + path}
+    photo_count = sum(len(shipment["photos"]) for shipment in shipments.values())
+    review = initial_review(row, products, photo_count)
+    credentials = purchase_credentials()
+    purchase_ids = {p["order1688"] for p in products}
+    purchase = purchase_options(next(iter(purchase_ids)), credentials) if (
+        credentials and len(purchase_ids) == 1 and "" not in purchase_ids) else []
+    units = {p["unit"] for p in purchase}
+    ordered = sum(p["quantity"] for p in purchase) if len(units) == 1 else None
+    if ordered is not None:
+        review.update(orderQuantity=ordered, orderSource="1688 원본 기준", unit=next(iter(units)))
+    if review["canInspectPhotos"] and (analyze or purchase):
+        reason = ""
+        if not purchase:
+            reason = "1688 원본 주문의 구매 옵션을 확인하지 못했습니다."
+        elif len(purchase) > 8 or ordered is None:
+            reason = "구매 옵션의 구성이나 수량 단위를 사람이 확인해야 합니다."
+        elif ordered != row["orderQuantity"]:
+            reason = "1688 원본 주문과 중판 주문의 수량이 다릅니다."
+        if reason:
+            review.update(status="hold", reason=reason, canReview=False, canInspectPhotos=False)
+    if analyze and review["canInspectPhotos"]:
+        shipment = next(iter(shipments.values()))
+        evidence = analyze_photos(purchase, photo_inputs(upstream, shipment), review["memoChecks"])
+        review = assessed_review(review, purchase, evidence, len(shipment["photos"]))
+    review["shippingAvailable"] = bool(action)
+    version = order_version(row)
+    return {"products": products, "purchaseOptions": purchase, "shipments": shipments, "review": review,
+            "managerMemo": row["managerMemo"], "adminMemo": row["adminMemo"],
+            "photoStatus": "available" if any(p["hasPhotos"] for p in products) else "missing" if products else "unknown",
+            "_order": version, "_evidence": fingerprint([version, products, purchase, shipments]), "_action": action}
+
+
+def load_order(number, *, analyze=False):
     with Jungpan() as upstream:
         upstream.login()
-        rows = parse_orders(upstream.request("GET", LIST + "&" + urlencode({**FILTER, "shOrdNo": number})), number)
-        if not rows:
-            return None
-        row = rows[0]
-        products = parse_products(upstream.request("POST", "/Admin/1688/Order_Pro_V_Data.asp", data={"ORD_SEQ": row["seq"]}))
-        shipments = {}
-        for product in products:
-            tracking = product["tracking"]
-            if tracking and product["hasPhotos"] and tracking not in shipments:
-                params = {"sOrdSeq": row["seq"], "sOrdNo": "", "sFrgIvcNo": tracking}
-                path = "/Admin/1688/Shoot_v.asp?" + urlencode(params)
-                shipments[tracking] = {"photos": parse_photos(upstream.request("GET", path), tracking),
-                                       "url": BASE + path}
-        return {"products": products, "shipments": shipments,
-                "managerMemo": row["managerMemo"], "adminMemo": row["adminMemo"]}
+        rows = scoped_orders(upstream, number)
+        return order_details(upstream, rows[0], analyze=analyze) if rows else None
+
+
+def save_inspection(number, details):
+    defaults = {"order_version": details["_order"], "evidence_version": details["_evidence"],
+                "result": details["review"].copy(), "reviewed_at": timezone.now(), "shipping_state": "", "shipping_note": ""}
+    with transaction.atomic():
+        inspection, created = ReceivingInspection.objects.select_for_update().get_or_create(order_id=number, defaults=defaults)
+        if not created:
+            if inspection.shipping_state in {"sending", "uncertain", "sent"}:
+                raise DataError("기존 출고 요청의 중판 상태를 먼저 확인해 주세요.")
+            for key, value in defaults.items():
+                setattr(inspection, key, value)
+            inspection.save(update_fields=(*defaults, "updated_at"))
+    details["review"].update(public_review(inspection, details["_order"]))
+
+
+def client_details(details):
+    return {key: value for key, value in details.items() if not key.startswith("_")}
+
+
+def dispatch_receiving(number, expected_version, *, check_only):
+    submitted = False
+    try:
+        with Jungpan() as upstream:
+            upstream.login()
+            if scoped_orders(upstream, number, send_type="Y"):
+                return "sent", "중판에서 출고대기 상태를 확인했습니다."
+            if check_only:
+                return "uncertain", "중판에서 출고대기 상태를 아직 확인하지 못했습니다."
+            rows = scoped_orders(upstream, number)
+            if not rows:
+                return "changed", "중판 입고 목록이 바뀌었습니다. 주문 상태를 확인해 주세요."
+            row = rows[0]
+            current = order_details(upstream, row)
+            if current["_evidence"] != expected_version or not current["review"]["canReview"] or not current["purchaseOptions"]:
+                return "changed", "검수 이후 주문·실사·메모가 바뀌었습니다. 다시 검수해 주세요."
+            action = current["_action"]
+            if not action:
+                return "failed", "중판에 출고확인요청(출고대기) 버튼이 없습니다."
+            # Send once. Read the resulting state even when the upstream response is lost.
+            rejected = False
+            submitted = True
+            try:
+                response = upstream.client.post(SHIPPING_PATH, data=action, timeout=18,
+                                                headers={"Referer": row["url"], "X-Requested-With": "XMLHttpRequest"})
+                response.raise_for_status()
+                result = response.json()
+                rejected = isinstance(result, dict) and "status" in result and str(result["status"]) != "200"
+            except (httpx.HTTPError, ValueError):
+                pass
+            if scoped_orders(upstream, number, send_type="Y"):
+                return "sent", "중판에서 출고대기 상태를 확인했습니다."
+            if rejected and scoped_orders(upstream, number):
+                return "failed", "중판에서 출고대기 전환을 거부했습니다. 중판 주문 상태를 확인해 주세요."
+    except DataError as error:
+        if not submitted and not check_only:
+            return "failed", str(error)
+    return "uncertain", "중판에서 출고대기 상태를 확인하지 못했습니다. 전환 결과를 다시 확인해 주세요."
 
 
 def permitted(request):
@@ -163,6 +415,7 @@ def permitted(request):
 
 @require_GET
 @never_cache
+@ensure_csrf_cookie
 def dashboard(request):
     if not permitted(request):
         return render(request, "receiving/denied.html", status=403)
@@ -179,15 +432,97 @@ def ready(request):
 
 @require_GET
 @never_cache
+def photos_api(request):
+    if not permitted(request):
+        return JsonResponse({"error": "등록된 사무실 네트워크에서 검수 화면을 열어 주세요."}, status=403)
+    numbers = request.GET.get("orders", "").split(",")
+    if len(numbers) > 20 or any(not re.fullmatch(r"[0-9]{12}", number) for number in numbers):
+        return JsonResponse({"error": "확인할 중판 주문번호를 확인해 주세요."}, status=400)
+    try:
+        with Jungpan() as upstream:
+            upstream.login()
+            rows = [row for row in scoped_orders(upstream) if row["id"] in numbers]
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                checks = pool.map(lambda row: photo_state(upstream, row), rows)
+                result = {row["id"]: state for row, state in zip(rows, checks)}
+        return JsonResponse({"photos": result})
+    except DataError as error:
+        return JsonResponse({"error": str(error)}, status=502)
+
+
+@require_GET
+@never_cache
 def orders_api(request, number=None):
     if not permitted(request):
         return JsonResponse({"error": "등록된 사무실 네트워크에서 검수 화면을 열어 주세요."}, status=403)
     if number is not None and not re.fullmatch(r"\d{12}", number):
         return JsonResponse({"error": "중판 주문번호 12자리를 확인해 주세요."}, status=400)
     try:
-        result = load_order(number) if number else {"orders": load_orders()}
+        result = load_order(number) if number else {
+            "orders": load_orders(), "photoReviewAvailable": vision_available() and bool(purchase_credentials())}
     except DataError as error:
         return JsonResponse({"error": str(error)}, status=502)
     if result is None:
         return JsonResponse({"error": "입고완료 목록에서 이 주문을 찾지 못했습니다."}, status=404)
-    return JsonResponse(result)
+    if number:
+        saved = ReceivingInspection.objects.filter(order_id=number).first()
+        result["review"] = current_review(result["review"], saved, result["_order"], result["_evidence"])
+    return JsonResponse(client_details(result))
+
+
+@require_POST
+@never_cache
+def review_api(request, number):
+    if not permitted(request):
+        return JsonResponse({"error": "등록된 사무실 네트워크에서 검수 화면을 열어 주세요."}, status=403)
+    if not re.fullmatch(r"\d{12}", number):
+        return JsonResponse({"error": "중판 주문번호 12자리를 확인해 주세요."}, status=400)
+    if not vision_available():
+        return JsonResponse({"error": "입고 실사 자동 검수가 연결되지 않았습니다."}, status=503)
+    if not purchase_credentials():
+        return JsonResponse({"error": "1688 원본 주문 조회가 연결되지 않았습니다."}, status=503)
+    try:
+        result = load_order(number, analyze=True)
+        if result is None:
+            return JsonResponse({"error": "입고완료 목록에서 이 주문을 찾지 못했습니다."}, status=404)
+        save_inspection(number, result)
+        return JsonResponse(client_details(result))
+    except DataError as error:
+        return JsonResponse({"error": str(error)}, status=502)
+
+
+@require_POST
+@never_cache
+def approve_api(request, number):
+    if not permitted(request):
+        return JsonResponse({"error": "등록된 사무실 네트워크에서 검수 화면을 열어 주세요."}, status=403)
+    try:
+        body = json.loads(request.body)
+        revision = body["revision"]
+        verify_only = body.get("verifyOnly", False)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        revision = None
+        verify_only = False
+    if (not re.fullmatch(r"[0-9]{12}", number) or not isinstance(revision, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", revision) or type(verify_only) is not bool):
+        return JsonResponse({"error": "다시 검수한 후 승인해 주세요."}, status=400)
+    with transaction.atomic():
+        inspection = ReceivingInspection.objects.select_for_update().filter(order_id=number).first()
+        if not inspection or inspection.evidence_version != revision:
+            return JsonResponse({"error": "검수 결과가 바뀌었습니다. 목록을 다시 조회해 주세요."}, status=409)
+        state = inspection.shipping_state
+        if state == "sent":
+            return JsonResponse({"state": state, "message": inspection.shipping_note})
+        if state == "sending" and inspection.updated_at >= timezone.now() - timedelta(minutes=2):
+            return JsonResponse({"error": "다른 직원이 이 주문을 처리 중입니다. 잠시 후 목록을 조회해 주세요."}, status=409)
+        check_only = verify_only or state in {"sending", "uncertain"}
+        if not check_only and (state == "changed" or inspection.result.get("status") != "normal"):
+            return JsonResponse({"error": "최신 검수 판정이 정상인 주문만 승인할 수 있습니다."}, status=409)
+        inspection.shipping_state = "sending"
+        inspection.shipping_note = "중판 상태를 확인하고 있습니다."
+        inspection.save(update_fields=("shipping_state", "shipping_note", "updated_at"))
+
+    state, message = dispatch_receiving(number, revision, check_only=check_only)
+    ReceivingInspection.objects.filter(pk=number, shipping_state="sending", updated_at=inspection.updated_at).update(
+        shipping_state=state, shipping_note=message, updated_at=timezone.now())
+    return JsonResponse({"state": state, "message": message})

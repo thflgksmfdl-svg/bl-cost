@@ -1,9 +1,11 @@
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
-from django.test import TestCase, override_settings
+import httpx
+from django.test import Client, TestCase, override_settings
 
 from .domain import DataError
-from .receiving import parse_orders, parse_products, parse_photos
+from .receiving import parse_orders, parse_products, parse_photos, purchase_options
+from .receiving_review import initial_review, assessed_review
 
 
 class ReceivingTests(TestCase):
@@ -36,13 +38,25 @@ class ReceivingTests(TestCase):
         form = """<form name="frmSearch"><select name="shWareTypeCd"><option value="">모두</option>
         <option value="1" selected>지정 배송지</option><option value="2">쿠팡</option></select>
         <input name="shStatusCd" value="6"><input name="shSendType" value="N"></form>"""
-        page = form + '<table id="orderTable">' + row + '</table>'
+        columns = '<thead><tr>' + '<th></th>' * 7 + '<th>수량/실제수량<br>총액</th></tr></thead>'
+        page = form + '<table id="orderTable">' + columns + row.replace("2 / 2", "3 / 4") + '</table>'
         found = parse_orders(page)
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0]["recipient"], "박검수")
         self.assertEqual(found[0]["managerMemo"], "검정")
         self.assertEqual(found[0]["adminMemo"], "입고 요청")
+        self.assertTrue(found[0]["memosAvailable"])
+        self.assertEqual(found[0]["orderQuantity"], 3)
+        self.assertEqual(found[0]["registeredQuantity"], 4)
+        self.assertIsNone(initial_review(found[0])["receiptQuantity"])
         self.assertEqual(parse_orders(page, "202612070002"), [])
+        for memo in ("需要贴条码", "条 码"):
+            excluded = page.replace("입고 요청", memo)
+            self.assertEqual(parse_orders(excluded), [])
+            self.assertEqual(parse_orders(excluded, "202612070001"), [])
+        manager_only = parse_orders(page.replace(">검정</textarea>", ">条码</textarea>"))
+        self.assertEqual(len(manager_only), 1)
+        self.assertEqual(initial_review(manager_only[0])["status"], "hold")
         with self.assertRaises(DataError):
             parse_orders(page.replace('value="N"', 'value="Y"'))
 
@@ -51,10 +65,10 @@ class ReceivingTests(TestCase):
         row = f"""<table><tr><td><input name="chkPRO"></td><td><a href="{url}"><img src="{url}"></a></td>
         <td>방석<br>검정</td><td></td><td><input name="sOrdValue" value="9000000000000000003">
         <input name="frgValue" value="TRACK123"><button>실사보기</button></td>
-        <td></td><td></td><td></td><td>2</td></tr></table>"""
+        <td></td><td>검정 · 대형</td><td></td><td>2</td></tr></table>"""
         product = parse_products(row)[0]
         self.assertEqual(product["reference"], url)
-        self.assertEqual(product["option"], "검정")
+        self.assertEqual(product["option"], "검정 · 대형")
         self.assertEqual(product["order1688"], "9000000000000000003")
         photo = """<table><tr><td>트래킹번호: TRACK123</td></tr>
         <tr><td><img src="/UpFile/OrdFrgImg/photo0.jpg"></td></tr>
@@ -63,3 +77,178 @@ class ReceivingTests(TestCase):
         <tr><td>트래킹번호: TRACK234</td></tr><tr><td><img src="/UpFile/OrdFrgImg/photo3.jpg"></td></tr></table>"""
         self.assertEqual(parse_photos(photo, "TRACK123"),
                          ["https://www.jungpan.com/UpFile/OrdFrgImg/photo1.jpg"])
+
+    def test_complex_order_shows_shipment_evidence_without_allocating_it(self):
+        row = {"orderQuantity": 3, "registeredQuantity": 4, "managerMemo": "다른 주문과 수량 합쳐"}
+        review = initial_review(row)
+        self.assertEqual(review["status"], "hold")
+        self.assertIn("합산", review["reason"])
+        evidence = {"total": {"quantity": 4, "complete": True, "photos": [1]},
+                    "origin": {"text": "MADE IN CHINA", "photos": [3]}, "specialReview": False}
+        result = assessed_review(review, [{"quantity": "4"}], evidence, 3)
+        self.assertEqual(result["shipmentQuantity"], 4)
+        self.assertIsNone(result["receiptQuantity"])
+        self.assertEqual(result["originStatus"], "confirmed")
+        self.assertEqual(result["status"], "hold")
+
+    def test_quantity_and_all_options_must_agree_for_normal_receiving(self):
+        row = {"orderQuantity": 4, "registeredQuantity": 4}
+        products = [{"quantity": "2"}, {"quantity": "2"}]
+        review = initial_review(row, products, photo_count=3)
+        def observations(count1, count2):
+            return {"options": [
+                {"index": 1, "quantity": count1, "complete": True, "quantityPhotos": [1], "visible": True, "photos": [1]},
+                {"index": 2, "quantity": count2, "complete": True, "quantityPhotos": [2], "visible": True, "photos": [2]},
+            ], "origin": {"text": None, "kind": "gold_origin_sticker_blurred", "photos": [3]}, "specialReview": False}
+        normal = assessed_review(review, products, observations(2, 2), 3)
+        self.assertEqual((normal["status"], normal["receiptQuantity"], normal["quantityStatus"]), ("normal", 4, "matched"))
+        mismatch = assessed_review(review, products, observations(1, 3), 3)
+        self.assertEqual((mismatch["status"], mismatch["receiptQuantity"], mismatch["quantityStatus"]), ("hold", 4, "different"))
+        self.assertEqual(mismatch["optionQuantities"], [1, 3])
+        self.assertEqual(mismatch["optionChecks"], [
+            {"receivedQuantity": 1, "visible": True, "photos": [1]},
+            {"receivedQuantity": 3, "visible": True, "photos": [2]},
+        ])
+        partial = observations(2, 2)
+        partial["options"][1]["quantityPhotos"] = [0]
+        pending = assessed_review(review, products, partial, 3)
+        self.assertEqual((pending["status"], pending["receiptQuantity"]), ("hold", None))
+        self.assertEqual(pending["optionChecks"][1], {"receivedQuantity": None, "visible": True, "photos": [2]})
+        for option in products:
+            option["unit"] = "个"
+        wrong_unit = observations(2, 2)
+        for option in wrong_unit["options"]:
+            option["unit"] = "盒"
+        self.assertEqual(assessed_review(review, products, wrong_unit, 3)["status"], "hold")
+
+    def test_bulk_total_may_match_but_does_not_replace_option_evidence(self):
+        products = [{"quantity": "100"}, {"quantity": "100"}]
+        review = initial_review({"orderQuantity": 200}, products, photo_count=3)
+        evidence = {"total": {"quantity": 200, "complete": True, "photos": [1]},
+                    "origin": {"text": "Made in China", "photos": [3]}, "specialReview": False}
+        result = assessed_review(review, products, evidence, 3)
+        self.assertEqual(result["quantityStatus"], "matched")
+        self.assertEqual(result["optionStatus"], "unknown")
+        self.assertEqual(result["status"], "hold")
+        evidence["options"] = [{"index": 1, "quantity": 101, "complete": True, "quantityPhotos": [1]}]
+        different = assessed_review(review, products, evidence, 3)
+        self.assertEqual((different["quantityStatus"], different["status"]), ("different", "hold"))
+
+    def test_customer_memo_cannot_be_skipped_when_other_checks_pass(self):
+        row = {"orderQuantity": 2, "registeredQuantity": 2, "managerMemo": "접지 말고 보내 주세요."}
+        products = [{"quantity": "2"}]
+        memo = initial_review(row, products, photo_count=2)
+        self.assertEqual((memo["status"], memo["memoStatus"]), ("hold", "manual"))
+        self.assertTrue(memo["canInspectPhotos"])
+        self.assertFalse(initial_review({**row, "managerMemo": "바코드 부착"}, products, photo_count=2)["canInspectPhotos"])
+        row.update(managerMemo="수량 확인", adminMemo="数量检查 确认有无破损 脏污")
+        routine = initial_review(row, products, photo_count=2)
+        evidence = {"options": [{"index": 1, "quantity": 2, "complete": True, "quantityPhotos": [1],
+                                 "visible": True, "photos": [1]}], "origin": {"text": "Made in China", "photos": [2]},
+                    "specialReview": False}
+        self.assertEqual(assessed_review(routine, products, evidence, 2)["status"], "hold")
+        evidence["condition"] = {"ok": True, "photos": [1]}
+        self.assertEqual(assessed_review(memo, products, evidence, 2)["status"], "hold")
+        checked = assessed_review(routine, products, evidence, 2)
+        self.assertEqual((checked["status"], checked["memoStatus"]), ("normal", "confirmed"))
+
+    @patch.dict("os.environ", {"RECEIVING_ALLOWED_NETWORKS": "127.0.0.1/32"})
+    def test_shared_review_and_one_approval_ignore_changed_and_duplicate_submissions(self):
+        from .models import ReceivingInspection
+        from .receiving import order_version, public_review
+
+        number = "202612070001"
+        row = {"id": number, "seq": "73", "orderQuantity": 2, "registeredQuantity": 2}
+        version = order_version(row)
+        check = ReceivingInspection.objects.create(order_id=number, order_version=version, evidence_version="a" * 64,
+                                                   result={"status": "normal", "receiptQuantity": 2})
+        shared = public_review(check, version)
+        self.assertEqual(shared["receiptQuantity"], 2)
+        self.assertIsNone(public_review(check, order_version({**row, "managerMemo": "바코드 부착"})))
+        path = f"/receiving/api/orders/{number}/approve/"
+        with patch("ledger.receiving.dispatch_receiving", return_value=("sent", "출고대기 전환을 확인했습니다.")) as dispatch:
+            self.assertEqual(self.client.post(path, {"revision": "b" * 64}, content_type="application/json").status_code, 409)
+            self.assertEqual(self.client.post(path, {"revision": "a" * 64}, content_type="application/json").json()["state"], "sent")
+            self.assertEqual(self.client.post(path, {"revision": "a" * 64}, content_type="application/json").json()["state"], "sent")
+            dispatch.assert_called_once()
+
+        check.shipping_state = ""
+        check.save()
+        with patch("ledger.receiving.dispatch_receiving", return_value=("uncertain", "상태를 확인해 주세요.")) as dispatch:
+            self.client.post(path, {"revision": "a" * 64, "verifyOnly": True}, content_type="application/json")
+            dispatch.assert_called_once_with(number, "a" * 64, check_only=True)
+
+    def test_exact_release_button_checks_current_evidence_before_one_write(self):
+        from .jungpan import soup
+        from .receiving import dispatch_receiving, shipping_fields
+
+        html = '<button class="btnSend_73" onclick=\'fncSend_M(73,1,"N","Y");\'>출고확인요청(출고대기)</button>'
+        fields = shipping_fields(soup(html), "73")
+        self.assertEqual(fields, {"ORD_SEQ": "73", "WAY_CD": "1", "mixtype": "N", "sKind": "Y"})
+        self.assertIsNone(shipping_fields(soup(html.replace("출고대기", "작업완료")), "73"))
+        self.assertIsNone(shipping_fields(soup(html.replace('"Y"', '"R"')), "73"))
+        number = "202612070001"
+        with patch("ledger.receiving.Jungpan") as connection, patch("ledger.receiving.scoped_orders") as read, patch(
+            "ledger.receiving.order_details", return_value={"_evidence": "fresh", "purchaseOptions": [{}],
+                                                             "review": {"canReview": True}, "_action": fields}
+        ):
+            upstream = connection.return_value.__enter__.return_value
+            read.side_effect = [[], [{"action": fields, "url": "https://www.jungpan.com/"}]]
+            self.assertEqual(dispatch_receiving(number, "old", check_only=False)[0], "changed")
+            upstream.client.post.assert_not_called()
+            read.side_effect = [[], [{"action": fields, "url": "https://www.jungpan.com/"}], [{"id": number}]]
+            upstream.client.post.side_effect = httpx.ReadTimeout("test lost response")
+            self.assertEqual(dispatch_receiving(number, "fresh", check_only=False)[0], "sent")
+            upstream.client.post.assert_called_once()
+
+    def test_photo_state_reports_missing_only_after_product_details_are_read(self):
+        from .receiving import photo_state
+
+        upstream = MagicMock()
+        upstream.request.return_value = '<table><tr><td><input name="chkPRO"></td>' + '<td></td>' * 8 + '</tr></table>'
+        self.assertEqual(photo_state(upstream, {"seq": "73"}), "missing")
+        upstream.request.return_value = '<p>오류</p>'
+        self.assertEqual(photo_state(upstream, {"seq": "74"}), "unknown")
+
+    def test_1688_purchase_options_require_the_original_order_number(self):
+        number = "9000000000000000003"
+        response = {"result": {"baseInfo": {"idOfStr": number}, "productItems": [
+            {"skuInfos": [{"value": "검정"}], "quantity": "2.00", "unit": "个",
+             "productImgUrl": ["http://cbu01.alicdn.com/black.jpg"]},
+            {"skuInfos": [{"value": "흰색"}], "quantity": 1, "unit": "个"},
+        ]}}
+        with patch("ledger.receiving.httpx.post") as request:
+            request.return_value.json.return_value = response
+            options = purchase_options(number, ("123", "test-secret", "test-token"))
+            self.assertEqual([(p["option"], p["quantity"]) for p in options], [("검정", 2), ("흰색", 1)])
+            self.assertEqual(options[0]["reference"], "https://cbu01.alicdn.com/black.jpg")
+            self.assertEqual(request.call_args.kwargs["data"]["orderId"], number)
+            response["result"]["baseInfo"]["idOfStr"] = "9000000000000000005"
+            self.assertEqual(purchase_options(number, ("123", "test-secret", "test-token")), [])
+
+    @override_settings(PRODUCTION=True)
+    @patch.dict("os.environ", {"RECEIVING_ALLOWED_NETWORKS": "192.0.2.33/32", "OPENAI_API_KEY": ""})
+    def test_photo_review_requires_office_csrf_and_configured_model(self):
+        client = Client(enforce_csrf_checks=True)
+        office = {"HTTP_CF_CONNECTING_IP": "192.0.2.33", "HTTP_CF_RAY": "example"}
+        dashboard = client.get("/receiving/", **office)
+        self.assertEqual(dashboard.status_code, 200)
+        token = client.cookies["csrftoken"].value
+        path = "/receiving/api/orders/202612070001/review/"
+        self.assertEqual(client.post(path, **office).status_code, 403)
+        self.assertEqual(client.post(path, HTTP_X_CSRFTOKEN=token, **office).status_code, 503)
+        with patch("ledger.receiving.vision_available", return_value=True), patch(
+            "ledger.receiving.purchase_credentials", return_value=None
+        ):
+            self.assertIn("1688 원본", client.post(path, HTTP_X_CSRFTOKEN=token, **office).json()["error"])
+        with patch("ledger.receiving.vision_available", return_value=True), patch(
+            "ledger.receiving.purchase_credentials", return_value=("123", "test-secret", "test-token")
+        ), patch(
+            "ledger.receiving.load_order", return_value={"review": {"status": "normal", "receiptQuantity": 4},
+                                                         "_order": "r" * 64, "_evidence": "e" * 64}
+        ) as load:
+            result = client.post(path, HTTP_X_CSRFTOKEN=token, **office)
+        self.assertEqual(result.json()["review"]["receiptQuantity"], 4)
+        self.assertIsNotNone(result.json()["review"]["reviewedAt"])
+        self.assertNotIn("_order", result.json())
+        load.assert_called_once_with("202612070001", analyze=True)

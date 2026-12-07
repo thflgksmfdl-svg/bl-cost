@@ -13,6 +13,20 @@ class MonthlyExchangeRate(models.Model):
         db_table = "blcost_monthly_exchange_rate"
 
 
+class ReceivingInspection(models.Model):
+    order_id = models.CharField(max_length=12, primary_key=True)
+    order_version = models.CharField(max_length=64)
+    evidence_version = models.CharField(max_length=64)
+    result = models.JSONField()
+    reviewed_at = models.DateTimeField(default=timezone.now)
+    shipping_state = models.CharField(max_length=12, blank=True)
+    shipping_note = models.TextField(blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "blcost_receiving_inspection"
+
+
 class Batch(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     bl = models.CharField(max_length=12, unique=True)
