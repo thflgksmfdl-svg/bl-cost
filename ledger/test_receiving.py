@@ -1,3 +1,4 @@
+from copy import deepcopy
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -77,6 +78,50 @@ class ReceivingTests(TestCase):
         <tr><td>트래킹번호: TRACK234</td></tr><tr><td><img src="/UpFile/OrdFrgImg/photo3.jpg"></td></tr></table>"""
         self.assertEqual(parse_photos(photo, "TRACK123"),
                          ["https://www.jungpan.com/UpFile/OrdFrgImg/photo1.jpg"])
+
+    def test_jungpan_child_options_read_quantities_from_their_detail_table(self):
+        from .receiving import parse_registered_options
+
+        table = """<table><thead><tr><th>번호</th><th>상품번호</th><th>상품이미지</th>
+        <th>상품명</th><th>국내상품명</th><th>쿠팡바코드번호</th><th>색상<br>사이즈</th><th>단가(￥),수량<br>합계</th></tr>
+        <tbody><tr><td>1</td><td></td><td></td><td>상품</td><td></td><td></td>
+        <td>B20<br>큰 옵션</td><td>¥ 10.45 * 4<br><span>¥ 41.8</span></td></tr>
+        <tr><td>1</td><td></td><td><img src="https://cbu01.alicdn.com/option.jpg"></td><td>상품</td><td></td><td></td>
+        <td>A15<br>작은 옵션</td><td>¥ 6.65 * 7<br><span>¥ 46.55</span></td></tr></tbody></thead></table>"""
+        self.assertEqual(parse_registered_options(table), [])
+        self.assertEqual(parse_registered_options('<div class="items-temp"><div class="itembox">' + table + '</div></div>'), [
+            {"option": "A15 · 작은 옵션", "quantity": 7, "reference": "https://cbu01.alicdn.com/option.jpg"},
+            {"option": "B20 · 큰 옵션", "quantity": 4, "reference": ""},
+        ])
+
+    @patch.dict("os.environ", {"RECEIVING_ALLOWED_NETWORKS": "127.0.0.1/32", "OPENAI_API_KEY": ""})
+    def test_direct_review_saves_tallies_without_automating_approval(self):
+        number = "209901010001"
+        path = f"/receiving/api/orders/{number}/"
+        revision = "a" * 64
+        photos = ["https://www.jungpan.com/UpFile/OrdFrgImg/photo1.jpg",
+                  "https://www.jungpan.com/UpFile/OrdFrgImg/photo2.jpg"]
+        details = {"products": [{"tracking": "TEST", "order1688": "9000000000000000003"}],
+                   "jungpanOptions": [{"option": "A", "quantity": 1}, {"option": "B", "quantity": 2}],
+                   "purchaseOptions": [], "shipments": {"TEST": {"photos": photos}},
+                   "review": initial_review({"orderQuantity": 3, "registeredQuantity": 3, "managerMemo": "포장 별도 요청"}),
+                   "_order": "b" * 64, "_evidence": revision}
+        observations = {"version": revision, "unit": "套", "options": [
+            {"option": "B", "quantity": 2, "photo": 1}, {"option": "A", "quantity": 1, "photo": 2},
+        ], "originPhoto": 2}
+        with patch("ledger.receiving.load_order", side_effect=lambda *a, **kw: deepcopy(details)):
+            self.assertEqual(self.client.get(path).json()["evidenceVersion"], revision)
+            self.assertEqual(self.client.post(path + "review/", {"direct": {**observations, "version": "c" * 64}},
+                                              content_type="application/json").status_code, 409)
+            unacceptable = {**observations, "options": [{"option": "A", "quantity": 1, "photo": 3}]}
+            self.assertEqual(self.client.post(path + "review/", {"direct": unacceptable},
+                                              content_type="application/json").status_code, 400)
+            result = self.client.post(path + "review/", {"direct": observations}, content_type="application/json")
+            self.assertEqual(result.status_code, 200)
+            saved = self.client.get(path).json()["review"]
+            self.assertEqual((saved["receiptQuantity"], saved["source"], saved["status"]), (3, "direct", "hold"))
+            self.assertEqual([p["receivedQuantity"] for p in saved["optionChecks"]], [1, 2])
+            self.assertEqual(self.client.post(path + "approve/", {"revision": revision}, content_type="application/json").status_code, 409)
 
     def test_complex_order_shows_shipment_evidence_without_allocating_it(self):
         row = {"orderQuantity": 3, "registeredQuantity": 4, "managerMemo": "다른 주문과 수량 합쳐"}

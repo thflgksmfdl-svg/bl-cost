@@ -185,6 +185,29 @@ def parse_products(html):
     return products
 
 
+def parse_registered_options(html):
+    options = []
+    # Jungpan shows the purchase rows separately from the aggregate warehouse product row.
+    for table in soup(html).select(".items-temp .itembox table"):
+        rows = table.find_all("tr")
+        columns = rows[0].find_all(["th", "td"], recursive=False) if rows else []
+        if len(columns) != 8 or "색상" not in columns[6].get_text() or "수량" not in columns[7].get_text():
+            continue
+        for row in rows[1:]:
+            cells = row.find_all("td", recursive=False)
+            if len(cells) != 8:
+                continue
+            line = next(cells[7].stripped_strings, "")
+            match = re.search(r"[*×]\s*([0-9][0-9,]*)\s*$", line)
+            quantity = count(match[1]) if match else None
+            if not quantity:
+                return []
+            image = cells[2].select_one("img[src]")
+            options.append({"option": cells[6].get_text(" · ", strip=True), "quantity": quantity,
+                            "reference": image_url(image["src"], ALIBABA_IMAGES) if image else ""})
+    return sorted(options, key=lambda p: (p["option"], p["quantity"], p["reference"]))
+
+
 def parse_photos(html, tracking):
     current = None
     urls = []
@@ -293,6 +316,7 @@ def photo_inputs(upstream, shipment):
 def order_details(upstream, row, *, analyze=False):
     product_html = upstream.request("POST", PRODUCT_PATH, data={"ORD_SEQ": row["seq"]})
     products = parse_products(product_html)
+    registered_options = parse_registered_options(product_html)
     action = row["action"] or shipping_fields(soup(product_html), row["seq"])
     shipments = {}
     for product in products:
@@ -327,10 +351,11 @@ def order_details(upstream, row, *, analyze=False):
         review = assessed_review(review, purchase, evidence, len(shipment["photos"]))
     review["shippingAvailable"] = bool(action)
     version = order_version(row)
-    return {"products": products, "purchaseOptions": purchase, "shipments": shipments, "review": review,
+    return {"products": products, "purchaseOptions": purchase, "jungpanOptions": registered_options,
+            "shipments": shipments, "review": review,
             "managerMemo": row["managerMemo"], "adminMemo": row["adminMemo"],
             "photoStatus": "available" if any(p["hasPhotos"] for p in products) else "missing" if products else "unknown",
-            "_order": version, "_evidence": fingerprint([version, products, purchase, shipments]), "_action": action}
+            "_order": version, "_evidence": fingerprint([version, products, purchase or registered_options, shipments]), "_action": action}
 
 
 def load_order(number, *, analyze=False):
@@ -348,6 +373,8 @@ def save_inspection(number, details):
         if not created:
             if inspection.shipping_state in {"sending", "uncertain", "sent"}:
                 raise DataError("기존 출고 요청의 중판 상태를 먼저 확인해 주세요.")
+            if defaults["result"].get("source") == "direct" and inspection.result.get("status") == "normal":
+                raise DataError("이미 정상 판정이 저장된 주문입니다.")
             for key, value in defaults.items():
                 setattr(inspection, key, value)
             inspection.save(update_fields=(*defaults, "updated_at"))
@@ -355,7 +382,53 @@ def save_inspection(number, details):
 
 
 def client_details(details):
-    return {key: value for key, value in details.items() if not key.startswith("_")}
+    public = {key: value for key, value in details.items() if not key.startswith("_")}
+    if "_evidence" in details:
+        public["evidenceVersion"] = details["_evidence"]
+    return public
+
+
+def record_direct_review(details, evidence):
+    purchase = details["purchaseOptions"] or details["jungpanOptions"]
+    incoming = evidence.get("options")
+    unit = evidence.get("unit")
+    state = details["review"]
+    shipments = details["shipments"]
+    tracking = {p["tracking"] for p in details["products"]}
+    order_ids = {p["order1688"] for p in details["products"]}
+    photos = next(iter(shipments.values()))["photos"] if len(shipments) == 1 else []
+    names = {p["option"] for p in purchase}
+    if (not purchase or not isinstance(incoming, list) or len(incoming) != len(purchase)
+            or len(names) != len(purchase) or "" in names or not photos or tracking != set(shipments)
+            or len(order_ids) != 1 or "" in order_ids or state.get("combined")
+            or sum(p["quantity"] for p in purchase) != state["orderQuantity"]):
+        raise DataError("한 화물에 연결된 주문 옵션과 실사 근거를 모두 확인해 주세요.")
+    if (not isinstance(unit, str) or unit not in {"个", "件", "套", "双", "对", "盒", "包", "EA", "개", "세트", "팩"}
+            or any(p.get("unit") not in (None, unit) for p in purchase)):
+        raise DataError("주문 수량 단위를 확인해 주세요.")
+
+    by_option = {}
+    for row in incoming:
+        option = row.get("option") if isinstance(row, dict) else None
+        quantity = row.get("quantity") if isinstance(row, dict) else None
+        photo = row.get("photo") if isinstance(row, dict) else None
+        if (not isinstance(option, str) or option not in names or option in by_option
+                or type(quantity) is not int or not 0 <= quantity <= 10**12
+                or type(photo) is not int or not 1 <= photo <= len(photos)):
+            raise DataError("옵션별 수량과 실사 번호를 확인해 주세요.")
+        by_option[option] = {"quantity": quantity, "unit": unit, "complete": True, "quantityPhotos": [photo],
+                             "visible": quantity > 0, "photos": [photo]}
+    origin_photo = evidence.get("originPhoto")
+    if origin_photo is not None and (type(origin_photo) is not int or not 1 <= origin_photo <= len(photos)):
+        raise DataError("원산지 표기를 확인한 실사 번호를 확인해 주세요.")
+    reason = "실사에서 직접 확인했습니다. 메모의 추가 요청을 확인해 주세요." if state.get("memoStatus") == "manual" else "실사에서 직접 확인했습니다. 출고 전 담당자 확인이 필요합니다."
+    details["review"] = assessed_review(
+        {**state, "unit": unit, "canReview": False, "reason": reason, "source": "direct"},
+        [{**p, "unit": unit} for p in purchase],
+        {"options": [{"index": i, **by_option[p["option"]]} for i, p in enumerate(purchase, 1)],
+         "origin": {"text": "Made in China", "photos": [origin_photo]} if origin_photo else {}},
+        len(photos),
+    )
 
 
 def dispatch_receiving(number, expected_version, *, check_only):
@@ -477,14 +550,29 @@ def review_api(request, number):
         return JsonResponse({"error": "등록된 사무실 네트워크에서 검수 화면을 열어 주세요."}, status=403)
     if not re.fullmatch(r"\d{12}", number):
         return JsonResponse({"error": "중판 주문번호 12자리를 확인해 주세요."}, status=400)
-    if not vision_available():
-        return JsonResponse({"error": "입고 실사 자동 검수가 연결되지 않았습니다."}, status=503)
-    if not purchase_credentials():
-        return JsonResponse({"error": "1688 원본 주문 조회가 연결되지 않았습니다."}, status=503)
     try:
-        result = load_order(number, analyze=True)
+        body = json.loads(request.body) if request.content_type == "application/json" else {}
+    except (ValueError, TypeError):
+        body = None
+    if not isinstance(body, dict) or ("direct" in body and not isinstance(body["direct"], dict)):
+        return JsonResponse({"error": "검수 요청 형식을 확인해 주세요."}, status=400)
+    direct = body.get("direct")
+    if direct is None:
+        if not vision_available():
+            return JsonResponse({"error": "입고 실사 자동 검수가 연결되지 않았습니다."}, status=503)
+        if not purchase_credentials():
+            return JsonResponse({"error": "1688 원본 주문 조회가 연결되지 않았습니다."}, status=503)
+    try:
+        result = load_order(number, analyze=direct is None)
         if result is None:
             return JsonResponse({"error": "입고완료 목록에서 이 주문을 찾지 못했습니다."}, status=404)
+        if direct is not None:
+            if direct.get("version") != result["_evidence"]:
+                return JsonResponse({"error": "주문 또는 실사가 바뀌었습니다. 다시 조회해 주세요."}, status=409)
+            try:
+                record_direct_review(result, direct)
+            except DataError as error:
+                return JsonResponse({"error": str(error)}, status=400)
         save_inspection(number, result)
         return JsonResponse(client_details(result))
     except DataError as error:

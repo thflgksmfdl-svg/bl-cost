@@ -115,12 +115,13 @@ function orderNumberButton(id) {
   });
   return copy;
 }
-function optionTable(options, original, review, photos) {
+function optionTable(options, source, review, photos) {
   const table = el('table');
   table.className = 'receiving-option-table';
   table.createCaption().textContent = '옵션별 입고 확인';
   const headings = table.createTHead().insertRow();
-  for (const label of ['옵션', original ? '1688 주문수량' : '중판 등록수량', '입고수량', '판정·근거']) {
+  const basis = {original: '1688 주문수량', jungpan: '중판 주문수량', registered: '중판 등록수량'}[source];
+  for (const label of ['옵션', basis, '입고수량', '판정·근거']) {
     const heading = el('th', label);
     heading.scope = 'col';
     headings.append(heading);
@@ -129,12 +130,14 @@ function optionTable(options, original, review, photos) {
   for (const [index, option] of options.entries()) {
     const row = body.insertRow();
     row.insertCell().textContent = option.option || '옵션 미등록';
-    row.insertCell().textContent = original ? quantity(option.quantity, option.unit) :
+    const hasBreakdown = source !== 'registered';
+    const unit = option.unit || (review.source === 'direct' ? review.unit : undefined);
+    row.insertCell().textContent = hasBreakdown ? quantity(option.quantity, unit) :
       (option.quantity == null || option.quantity === '' ? '미확인' : option.quantity + '개');
-    const check = original ? review.optionChecks?.[index] : null;
-    const received = original ? (check ? check.receivedQuantity : review.optionQuantities?.[index]) : null;
-    const visible = original && (check?.visible ?? (review.optionStatus === 'confirmed'));
-    row.insertCell().textContent = quantity(received, option.unit);
+    const check = hasBreakdown ? review.optionChecks?.[index] : null;
+    const received = hasBreakdown ? (check ? check.receivedQuantity : review.optionQuantities?.[index]) : null;
+    const visible = hasBreakdown && (check?.visible ?? (review.optionStatus === 'confirmed'));
+    row.insertCell().textContent = quantity(received, unit);
     const mismatch = received != null && received !== option.quantity;
     const kind = mismatch ? 'hold' : visible && received != null ? 'normal' : visible ? 'pending' : 'unknown';
     const verdict = mismatch ? '수량 불일치' : visible && received != null ? '일치' : visible ? '실물 확인' : '실물 미확인';
@@ -165,7 +168,10 @@ function renderEvidence(container, data, review) {
   if (review.evidence || review.memoStatus === 'manual') container.append(reviewEvidence(review));
   container.append(identifiers);
   const purchase = data.purchaseOptions || [];
+  const options = purchase.length ? purchase : data.jungpanOptions || [];
+  const optionSource = purchase.length ? 'original' : 'jungpan';
   const trackings = new Set(data.products.map(product => product.tracking));
+  const combinedOptions = trackings.size > 1 && options.length;
   for (const tracking of trackings) {
     const products = data.products.filter(p => p.tracking === tracking);
     const shipment = data.shipments[tracking];
@@ -176,14 +182,16 @@ function renderEvidence(container, data, review) {
     container.append(heading);
     const comparison = el('div');
     comparison.className = 'receiving-comparison';
-    const references = purchase.length ? purchase : products;
+    const shownOptions = !combinedOptions && options.length ? options : products;
+    const references = shownOptions.some(p => p.reference) ? shownOptions : products;
     comparison.append(previewGallery([...new Set(references.map(p => p.reference).filter(Boolean))],
-      purchase.length ? '1688 옵션 이미지' : '1688 이미지 · 중판 등록', 3),
+      references === products ? '1688 이미지 · 중판 등록' : purchase.length ? '1688 옵션 이미지' : '중판 옵션 이미지', 3),
       previewGallery(photos, '입고 실사', 3));
     container.append(comparison);
     if (shipment?.url) container.append(external(shipment.url, '중판 실사 전체 열기 ↗'));
-    container.append(optionTable(purchase.length ? purchase : products, purchase.length > 0, review, photos));
+    if (!combinedOptions) container.append(optionTable(shownOptions, options.length ? optionSource : 'registered', review, photos));
   }
+  if (combinedOptions) container.append(optionTable(options, optionSource, {}, []));
 }
 async function request(url, method = 'GET', body) {
   const options = {method, cache: 'no-store', signal: AbortSignal.timeout(method === 'POST' ? 85000 : 50000)};
@@ -250,7 +258,7 @@ function reviewSummary(row) {
   const metrics = el('dl');
   metrics.className = 'receiving-metrics';
   let received = quantity(data.receiptQuantity, data.unit);
-  let receiptSource = '입고 실사 확인';
+  let receiptSource = data.source === 'direct' ? '실사 직접 확인' : '입고 실사 확인';
   if (data.shipmentQuantity != null) {
     received = '총 ' + quantity(data.shipmentQuantity, data.unit);
     receiptSource = '합산 · 주문별 미확인';
