@@ -1,0 +1,15 @@
+{% extends 'receiving/base.html' %}{% load static %}
+{% block content %}
+<h1>직접수령 검수·출고대기</h1>
+<p>중판 입고완료 · 지정 배송지 · 조회 전용</p>
+<section class="receiving-panel" aria-labelledby="receiving-list-title">
+  <div class="receiving-toolbar">
+    <h2 id="receiving-list-title">검수 목록</h2>
+    <button class="primary" id="receiving-load" type="button">입고 주문 조회</button>
+    <label for="receiving-search">수취인 또는 주문번호</label><input type="search" id="receiving-search">
+  </div>
+  <p role="status" id="receiving-status">입고 주문 조회를 눌러 주세요.</p>
+  <ul id="receiving-orders" class="receiving-orders"></ul>
+</section>
+{% endblock %}
+{% block scripts %}<script type="module" src="{% static 'receiving.js' %}"></script>{% endblock %}

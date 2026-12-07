@@ -70,10 +70,13 @@ Render Docker Web Service에서 이 저장소 `main`을 연결합니다. Dockerf
 | `JUNGPAN_ADMIN_PWD2` | 중판 추가 로그인 값 |
 | `GOOGLE_SERVICE_ACCOUNT_JSON` | 지정 시트 편집 권한만 부여한 서비스 계정 JSON |
 | `GOOGLE_SPREADSHEET_ID` | 대상 시트 ID. 생략 시 기존 작업비 시트 |
+| `RECEIVING_ALLOWED_NETWORKS` | 직접수령 검수에 접속할 사무실 공인 IP 또는 CIDR. 여러 개는 쉼표로 구분 |
 
 JSON 키는 저장소에 올리지 않습니다. 파일 방식은 `GOOGLE_APPLICATION_CREDENTIALS`도 지원합니다. 비밀번호·키·메모는 로그에 출력하지 않습니다.
 
 Render Free는 유휴 시 중지될 수 있습니다. 진행 내용은 PostgreSQL에 보관하고 재시작 후 이어서 수집합니다. DB는 기존 HS 서비스와 자원을 공유합니다. 스키마 분리로 데이터는 구분하지만 부하와 장애는 공유합니다.
+
+직접수령 검수는 `/receiving/`에서 열립니다. 등록된 네트워크에서는 별도 직원 로그인 없이 접근할 수 있습니다. 중판 입고완료·지정 배송지 주문과 중판에 연결된 1688 이미지, 실사와 메모를 조회합니다. 목록은 먼저 불러오고 실사는 주문별로 펼칠 때 읽습니다. 출고대기 전환은 제공하지 않습니다. 공개 `/receiving/ready/`는 준비 상태만 반환합니다.
 
 ## 로컬 확인
 
