@@ -454,12 +454,14 @@ def record_direct_review(details, evidence):
     )
 
 
-def check_jungpan_shipping(number, inspection=None):
+def check_jungpan_shipping(number, inspection=None, *, retry_when_received=False):
     try:
         with Jungpan() as upstream:
             upstream.login()
             if scoped_orders(upstream, number, send_type="Y"):
                 return {"state": "sent", "message": "중판에서 출고대기 상태를 확인했습니다."}
+            if retry_when_received and scoped_orders(upstream, number):
+                return {"state": "failed", "message": "중판에 입고완료로 남아 있습니다. 출고대기를 다시 승인할 수 있습니다."}
             if inspection:
                 rows = scoped_orders(upstream, number)
                 if not rows:
@@ -685,6 +687,6 @@ def approve_api(request, number):
 
     if not check_only:
         return JsonResponse(shipping_status(inspection), status=202)
-    result = check_jungpan_shipping(number)
+    result = check_jungpan_shipping(number, retry_when_received=verify_only and state == "uncertain")
     finish_shipping(inspection, result)
     return JsonResponse(result)

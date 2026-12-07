@@ -326,6 +326,9 @@ class ReceivingTests(TestCase):
             self.assertEqual(self.client.post(worker, {**complete, "claim": "stale"}, **auth).status_code, 409)
             self.assertEqual(self.client.post(worker, complete, **auth).json()["state"], "uncertain")
             self.assertEqual(self.client.get(path).json()["state"], "uncertain")
+            read.side_effect = [[], [row]]
+            self.assertEqual(self.client.post(path, {"revision": revision, "verifyOnly": True},
+                                              content_type="application/json").json()["state"], "failed")
             read.side_effect = [[row]]
             self.assertEqual(self.client.post(path, {"revision": revision, "verifyOnly": True},
                                               content_type="application/json").json()["state"], "sent")
