@@ -297,6 +297,8 @@ class ReceivingTests(TestCase):
         row = {"id": number, "seq": "73", "orderQuantity": 2, "registeredQuantity": 2}
         version = order_version(row)
         revision = "a" * 64
+        unrelated = ReceivingInspection.objects.create(order_id="209901010099", order_version=version, evidence_version=revision,
+                                                        shipping_state="queued", result={"status": "normal"})
         check = ReceivingInspection.objects.create(order_id=number, order_version=version, evidence_version=revision,
                                                    result={"status": "normal", "receiptQuantity": 2, "source": "direct"})
         shared = public_review(check, version)
@@ -315,9 +317,11 @@ class ReceivingTests(TestCase):
             read.assert_not_called()
             self.assertEqual(self.client.post(worker, {"action": "claim"}, content_type="application/json").status_code, 403)
             read.side_effect = [[], [row], [], [row]]
-            job = self.client.post(worker, {"action": "claim"}, **auth).json()["job"]
+            job = self.client.post(worker, {"action": "claim", "id": number}, **auth).json()["job"]
             self.assertEqual((job["id"], job["seq"]), (number, "73"))
-            self.assertIsNone(self.client.post(worker, {"action": "claim"}, **auth).json()["job"])
+            self.assertIsNone(self.client.post(worker, {"action": "claim", "id": number}, **auth).json()["job"])
+            unrelated.refresh_from_db()
+            self.assertEqual(unrelated.shipping_state, "queued")
             complete = {"action": "complete", "id": number, "claim": job["claim"], "outcome": "done"}
             self.assertEqual(self.client.post(worker, {**complete, "claim": "stale"}, **auth).status_code, 409)
             self.assertEqual(self.client.post(worker, complete, **auth).json()["state"], "uncertain")

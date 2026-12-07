@@ -605,9 +605,15 @@ def chrome_api(request):
     if not isinstance(body, dict):
         return JsonResponse({"error": "요청 형식을 확인해 주세요."}, status=400)
     if body.get("action") == "claim":
+        number = body.get("id")
+        if "id" in body and (not isinstance(number, str) or not re.fullmatch(r"[0-9]{12}", number)):
+            return JsonResponse({"error": "중판 주문번호 12자리를 확인해 주세요."}, status=400)
         with transaction.atomic():
-            inspection = ReceivingInspection.objects.select_for_update().filter(
-                shipping_state="queued", updated_at__gte=timezone.now() - CHROME_WAIT).order_by("updated_at").first()
+            pending = ReceivingInspection.objects.select_for_update().filter(
+                shipping_state="queued", updated_at__gte=timezone.now() - CHROME_WAIT)
+            if number:
+                pending = pending.filter(pk=number)
+            inspection = pending.order_by("updated_at").first()
             if not inspection:
                 return JsonResponse({"job": None})
             inspection.shipping_state = "sending"
