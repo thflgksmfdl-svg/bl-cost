@@ -387,10 +387,10 @@ function sharedCostNote(o){
   if(!o.shared_cost_order)return "";
   return o.shared_cost_primary?"같은 주문서의 공통 포장·CBM 비용은 이 오더에만 반영됩니다.":`공통 포장·CBM 비용은 오더 ${o.shared_cost_order}에 반영됩니다.`;
 }
-function identity(o){
+function identity(o,orderInfo=node("p",`주문번호 ${o.shop_orders.join(", ")}`,"identifier")){
   const block=node("div",undefined,"bill-identity");
   if(o.manual_added)block.append(node("span","수동 추가건","manual-label"));
-  block.append(node("h3",o.customer||"고객명 확인 필요"),node("p",`주문번호 ${o.shop_orders.join(", ")}`,"identifier"));
+  block.append(node("h3",o.customer||"고객명 확인 필요"),orderInfo);
   const shared=sharedCostNote(o);if(shared)block.append(node("p",shared,"help"));
   return block;
 }
@@ -414,8 +414,26 @@ function renderDecisions(){const list=$("#decisions");list.replaceChildren();for
   const edit=node("button",canDecline(o)?"시간·금액 입력":"필요한 정보 입력","quiet");edit.type="button";edit.disabled=!canEdit();edit.onclick=()=>openOrder(o);actions.append(edit,sourceLinks(o));article.append(actions);list.append(article);
 }}
 function renderCompleted(){const orders=state.batch.completed_decisions||[];$("#completed-section").hidden=!orders.length;$("#completed-heading").textContent=`결정 완료 ${orders.length}건 · 다시 수정 가능`;const list=$("#completed-decisions");list.replaceChildren();for(const o of orders){const article=node("article",undefined,"completed-row"),content=node("div");content.append(identity(o));const parts=[];if(Number(o.extra_hours))parts.push(`추가 ${qty(o.extra_hours)}시간`);if(Number(o.extra_amount))parts.push(`별도 ${money(o.extra_amount)}`);content.append(node("p",parts.join(" · ")||"추가 청구 없음","decision-result"));const edit=node("button","결정 수정","quiet");edit.type="button";edit.disabled=!canEdit();edit.onclick=()=>openOrder(o);article.append(content,edit);list.append(article);}}
+function invoiceOrderNumbers(order){
+  const info=node("div",undefined,"invoice-order-id identifier");
+  info.append(node("span","1688 오더넘버"));
+  for(const number of order.shop_orders){
+    const field=node("span",undefined,"invoice-number");
+    const button=node("button",number,"text-button"),toast=node("span",undefined,"copy-toast");
+    button.type="button";button.setAttribute("aria-label",`1688 오더넘버 ${number} 복사`);
+    toast.setAttribute("role","status");
+    let timer;
+    button.onclick=async()=>{
+      try{await navigator.clipboard.writeText(number);toast.textContent="오더넘버를 복사했어요";}
+      catch{toast.textContent="복사하지 못했어요. 번호를 직접 선택해 주세요.";}
+      clearTimeout(timer);timer=setTimeout(()=>{toast.textContent="";},2400);
+    };
+    field.append(button,toast);info.append(field);
+  }
+  return info;
+}
 function renderInvoices(){const list=$("#invoices");list.replaceChildren();for(const o of state.batch.invoices||[]){
-  const article=node("article",undefined,"invoice-row"),header=node("div",undefined,"invoice-heading"),total=node("div",undefined,"invoice-total");total.append(node("span","최종 청구액 (VAT 포함)"),node("strong",money(o.calculation.total),"invoice-amount"));header.append(identity(o),total);article.append(header);
+  const article=node("article",undefined,"invoice-row"),header=node("div",undefined,"invoice-heading"),total=node("div",undefined,"invoice-total");total.append(node("span","최종 청구액 (VAT 포함)"),node("strong",money(o.calculation.total),"invoice-amount"));header.append(identity(o,invoiceOrderNumbers(o)),total);article.append(header);
   const c=o.calculation,breakdown=node("dl",undefined,"invoice-breakdown");for(const [label,value] of [["작업비",c.work_charge],["박스비",c.box_charge],["부피 추가비 (VAT 포함)",c.cbm_charge],["추가시간",c.extra_time_charge],["별도 추가금",c.extra_amount]])if(Number(value)){const part=node("div");part.append(node("dt",label),node("dd",money(value)));breakdown.append(part);}article.append(breakdown);
   const adjustment=Number(c.total)-Number(c.automatic_total);
   if(o.manual_total!=null&&adjustment){const part=node("div");part.append(node("dt",adjustment<0?"할인":"청구액 조정"),node("dd",money(adjustment)));breakdown.append(part);}

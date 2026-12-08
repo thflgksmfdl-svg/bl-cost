@@ -43,6 +43,34 @@ test('review order number opens Jungpan and the 1688 button copies the raw ident
   assert.equal(r.element('#review-copy-status').textContent,'');
 });
 
+test('customer invoice displays and copies the 1688 order number',async()=>{
+  const order={shop_orders:['3300000000000000001'],
+    customer:'예시 고객',calculation:{total:'41250'},
+    message:'안녕하세요.\n\n1688 오더넘버 3300000000000000001 추가 비용 안내드립니다.\n- 최종 청구금액 41,250원'};
+  const r=setup({...saved(),id:'batch',invoices:[order]});
+  const clipboard=[],list=r.element('#invoices');
+  list.replaceChildren=function(){this.children=[];};
+  list.append=function(child){this.children.push(child);};
+  r.run(`document.createElement=()=>({children:[],append(...items){this.children.push(...items)},setAttribute(){}})`);
+  r.run('globalThis.navigator={clipboard:{}}').clipboard.writeText=async value=>clipboard.push(value);
+  r.run('renderInvoices()');
+  const [header,,tools]=list.children[0].children;
+  const info=header.children[0].children[1];
+  const [details,actions]=tools.children;
+  const message=details.children[1],copy=actions.children[0];
+  const [label,number]=info.children;
+  assert.equal(label.textContent,'1688 오더넘버');
+  assert.equal(number.children[0].textContent,order.shop_orders[0]);
+  await number.children[0].onclick();
+  assert.deepEqual(clipboard,order.shop_orders);
+  assert.equal(number.children[1].textContent,'오더넘버를 복사했어요');
+  r.timers.at(-1)();
+  assert.equal(number.children[1].textContent,'');
+  assert.equal(message.value,order.message);
+  await copy.onclick();
+  assert.equal(clipboard.at(-1),message.value);
+});
+
 test('legacy verified saves link to the updated rows instead of claiming new inserts',()=>{
   const r=setup(saved());r.run('renderSheetReceipt()');
   assert.equal(r.element('#sheet-receipt').hidden,false);

@@ -123,7 +123,7 @@ def serialized(batch, detail=False):
             if order["reviewed"]:
                 completed.append(o)
             if (not issues or order["reviewed"]) and c["ready"] and decimal(c["total"]) > 0:
-                o["message"]=invoice_message(order,batch.rules)
+                o["message"]=invoice_message(order,batch.rules,order_label="1688 오더넘버")
                 invoices.append(o)
         data.update(decisions=decisions,completed_decisions=completed,invoices=invoices,manual_orders=manual_orders,held_orders=held_orders,sheet_result=batch.sheet_result,
                     rules={k:v for k,v in batch.rules.items() if k in ("month","version","free_boxes","exchange","exchange_source")},

@@ -351,6 +351,7 @@ class WorkflowTests(TestCase):
         self.assertEqual(response.status_code, 200, response.content)
         invoice = response.json()["invoices"][0]
         self.assertEqual(invoice["manual_total"], "280500")
+        self.assertIn(f"\n1688 오더넘버 {invoice['shop_orders'][0]} 추가 비용 안내드립니다.\n", invoice["message"])
         self.assertIn("할인: 9,900원", invoice["message"])
         self.batch.refresh_from_db()
         self.assertEqual(self.batch.orders[0]["work"]["작업시간"], "21.6")
