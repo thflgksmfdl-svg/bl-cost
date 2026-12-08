@@ -25,6 +25,27 @@ def ready_order():
 
 
 class ManualResolutionTests(TestCase):
+    def test_order_memo_closes_review_without_changing_hold_or_sheet_receipt(self):
+        from .domain import hold_duplicate
+
+        order = ready_order()
+        hold_duplicate(order, OWNER, order["shop_orders"][0], 2370)
+        receipt = {"verified": True, "synced_revision": 3}
+        batch = Batch.objects.create(bl=BL, orders=[order], rules=RULES, state="saved", revision=3, sheet_result=receipt)
+        held = self.detail(batch)["held_orders"][0]
+        data = {"order_id": order["id"], "review_key": held["review_key"], "memo": "기존 BL의 동일 청구 확인"}
+        result = self.post(batch, "confirm_hold", **data).json()
+        self.assertTrue(result["review_complete"])
+        self.assertEqual(result["summary"]["invoice_count"], 0)
+        self.assertEqual(self.post(batch, "confirm_hold", **data).status_code, 400)
+        batch.refresh_from_db()
+        self.assertEqual((batch.revision, batch.sheet_result, batch.orders), (3, receipt, [order]))
+        order["billing_hold"]["row"] = 2371
+        batch.orders = [order]
+        batch.save(update_fields=["orders"])
+        self.assertFalse(self.detail(batch)["review_complete"])
+        self.assertEqual(self.post(batch, "confirm_hold", **data).status_code, 400)
+
     def post(self, batch, action, **values):
         data = {"revision": batch.revision, **values}
         return self.client.post(f"/bl-cost/api/batches/{batch.id}/{action}/", json.dumps(data), content_type="application/json")
@@ -44,8 +65,11 @@ class ManualResolutionTests(TestCase):
         self.assertEqual(detail["summary"]["held_count"], 1)
         self.assertEqual(detail["decisions"], [])
         self.assertEqual(detail["completed_decisions"], [])
-        self.assertEqual(detail["held_orders"], [{"id": duplicate["id"], "customer": duplicate["customer"],
-                         "jungpan_order": duplicate["jungpan_order"], "shop_orders": duplicate["shop_orders"], "billing_hold": hold}])
+        held, = detail["held_orders"]
+        self.assertEqual(held["id"], duplicate["id"])
+        self.assertEqual(held["billing_hold"], hold)
+        self.assertIsNone(held["confirmation"])
+        self.assertTrue(held["review_key"])
         group = self.client.get(f"/bl-cost/api/bulk-lookups/?bl={BL}&bl={OWNER}").json()
         self.assertEqual(group["collision"], "")
         self.assertEqual(group["batches"][0]["summary"]["held_count"], 1)

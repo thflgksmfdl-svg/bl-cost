@@ -4,7 +4,7 @@
   <section class="lookup" aria-label="BL 조회"><form id="lookup-form">{% csrf_token %}
     <label for="bl">조회할 BL 번호</label>
     <p id="lookup-guide" class="help">한 줄에 BL 번호 하나씩 입력하세요. 최대 30줄을 붙여넣을 수 있습니다.</p>
-    <div class="lookup-control"><textarea id="bl" name="bl" rows="4" inputmode="numeric" spellcheck="false" placeholder="202612030050&#10;202612030048" required aria-describedby="lookup-guide lookup-help"></textarea><button class="primary" id="lookup-button" type="submit">청구 내역 가져오기</button></div>
+    <div class="lookup-control"><textarea id="bl" name="bl" rows="4" inputmode="numeric" spellcheck="false" placeholder="ex. 168830704295" required aria-describedby="lookup-guide lookup-help"></textarea><button class="primary" id="lookup-button" type="submit">청구 내역 가져오기</button></div>
     <p id="lookup-help" class="help" aria-live="polite"></p>
   </form></section>
   <details class="lookup-history"><summary>이전에 조회한 BL</summary><ul id="history-list" class="history-list" role="list"></ul></details>
@@ -73,14 +73,15 @@
   </form>
 </dialog>
 <dialog id="review-dialog" aria-labelledby="review-title"><form id="review-form">
-  <div class="dialog-heading"><div><h2 id="review-title">추가 비용 결정</h2><p id="review-subtitle"></p><p id="review-order" class="identifier"></p></div><button type="button" class="quiet" id="close-dialog">닫기</button></div>
+  <div class="dialog-heading"><div><h2 id="review-title">추가 비용 결정</h2><p id="review-subtitle"></p><dl class="review-identifiers identifier"><div><dt>중판 주문번호</dt><dd id="review-order"></dd></div><div><dt>1688 오더넘버</dt><dd class="review-shop-order-field"><div id="review-shop-orders"></div><p id="review-copy-status" class="copy-toast" role="status" aria-live="polite" aria-atomic="true"></p></dd></div></dl></div><button type="button" class="quiet" id="close-dialog">닫기</button></div>
   <div class="dialog-body"><div class="review-layout">
     <section class="review-context" aria-labelledby="review-memo-heading">
-      <div class="memo-heading"><div><span class="source-label">중판 원문</span><h3 id="review-memo-heading">입고오류메시지</h3></div><div id="review-source-links" class="source-links"></div></div>
+      <div class="memo-heading"><div><span class="source-label">중판 원문</span><h3 id="review-memo-heading">입고오류메시지</h3></div><img id="review-product-image" width="80" height="80" alt="대표 상품 사진" referrerpolicy="no-referrer" hidden></div>
       <p id="review-memo" class="memo"></p>
+      <p id="review-opp-usage" class="help" hidden></p>
       <p id="review-shared-cost" class="help" hidden></p>
       <dl id="review-hours" class="work-time-summary" aria-live="polite" aria-atomic="true">
-        <div><dt>주문서 상 작업시간</dt><dd id="review-actual-hours"></dd></div>
+        <div><dt>주문서 상 작업시간 <small id="review-work-source" class="field-note" hidden>입고오류메시지 기준</small></dt><dd id="review-actual-hours"></dd></div>
         <div><dt>해당 주문 기본 무료시간</dt><dd id="review-free-hours"></dd></div>
         <div class="work-time-total"><dt>이번 청구할 작업시간</dt><dd id="review-charge-hours"></dd></div>
       </dl>
@@ -93,17 +94,24 @@
       <h3 id="review-entry-heading">추가 청구</h3><p id="review-question" class="review-question"></p>
       <ul id="review-decisions" class="review-decisions" hidden></ul>
       <div class="form-grid corrections"><label id="customer-field" hidden>고객명<input name="customer" maxlength="200"></label><label id="mode-field" hidden>입고방식<select name="mode"><option value="">선택하세요</option><option value="직접수령">직접수령</option><option value="로켓그로스">로켓그로스</option></select></label><label id="opp-field" hidden>opp 실사용량<input name="opp" type="number" min="0" step="1"></label><label id="boxes-field" hidden>박스 실사용량<input name="boxes" type="number" min="0" step="1"></label><label id="free-hours-field" hidden>적용할 무료시간<input name="free_hours_override" type="number" min="0" step="0.1"></label></div>
-      <section class="cbm-entry" aria-labelledby="cbm-entry-heading">
-        <div class="section-heading"><h4 id="cbm-entry-heading">CBM 초과비용</h4><span class="free-cbm">기본 무료 <strong>3 CBM</strong></span></div>
+      <details class="cbm-entry">
+        <summary>CBM 초과비용 <span class="free-cbm">기본 무료 <strong>3 CBM</strong> · <span id="cbm-folded-fee"></span></span></summary>
         <label id="cbm-field" for="order-cbm">주문건 전체 CBM <span class="field-note">직접 입력</span></label><div class="unit-input"><input id="order-cbm" name="cbm" type="number" min="0" max="1000000000" step="any" required aria-describedby="cbm-input-help cbm-summary"><span aria-hidden="true">CBM</span></div>
         <p id="cbm-input-help" class="help">초과분이 아닌 전체 부피를 입력하세요. 3 CBM을 넘는 부분만 계산합니다.</p>
         <p id="cbm-summary" class="cbm-summary" aria-live="polite"></p>
-      </section>
+      </details>
       <div class="form-grid charge-fields"><div><label for="extra-hours">추가 청구시간</label><div class="unit-input"><input id="extra-hours" name="extra_hours" type="number" min="0" step="0.1" value="0" aria-describedby="charge-input-help"><span aria-hidden="true">시간</span></div></div><div><label for="extra-amount">별도 추가금액 <span class="field-note">VAT 포함 · 자동 합계</span></label><div class="unit-input"><input id="extra-amount" type="text" readonly aria-describedby="extra-amount-detail"><span aria-hidden="true">원</span></div><p id="extra-amount-detail" class="help"></p></div></div>
       <div class="other-charge"><label for="other-amount">기타 추가금액 <span class="field-note">VAT 포함 · 직접 입력</span></label><div class="unit-input"><input id="other-amount" name="extra_amount" type="number" min="0" step="1" value="0" aria-describedby="other-amount-help"><span aria-hidden="true">원</span></div><p id="other-amount-help" class="help">CBM 비용을 제외한 OPP·기타 부자재 비용만 입력하세요.</p></div>
       <p id="charge-input-help" class="help">같은 비용을 시간과 금액에 중복 입력하지 마세요.</p>
+      <details id="manual-total-details" class="other-charge">
+        <summary>최종 청구금액 직접 입력</summary>
+        <label for="manual-total">받을 금액 <span class="field-note">VAT 포함</span></label>
+        <div class="unit-input"><input id="manual-total" name="manual_total" type="number" min="0" max="1000000000" step="1" inputmode="numeric" aria-describedby="manual-total-help"><span aria-hidden="true">원</span></div>
+        <p id="manual-total-help" class="help">빈칸으로 저장하면 자동 계산 금액을 적용합니다. 0원을 입력하면 청구하지 않습니다.</p>
+      </details>
       <label for="charge-reason" class="reason-label">청구 사유</label><textarea id="charge-reason" name="reason" rows="3" maxlength="1000" placeholder="추가 비용의 사유를 남겨 주세요."></textarea>
       <dl class="price-preview" aria-live="polite"><div><dt>기본 작업·박스비</dt><dd id="preview-base"></dd></div><div><dt>추가시간 비용</dt><dd id="preview-time"></dd></div><div><dt>별도 추가금액 <span class="field-note">CBM + 기타</span></dt><dd id="preview-extra"></dd></div></dl>
+      <p id="preview-manual-total" class="help" aria-live="polite" hidden></p>
       <p id="review-error" class="help" role="alert"></p>
     </section>
   </div></div>
@@ -116,7 +124,7 @@
 </form></dialog>
 <aside id="lookup-toast" class="lookup-toast" role="status" aria-live="polite" aria-atomic="true" hidden>
   <img data-src="{{ app_root }}{% static 'bunny-working.svg' %}" width="80" height="88" alt="" aria-hidden="true">
-  <div class="lookup-toast-copy"><strong>조회 요청을 보냈어요</strong><p>잠시만 기다려 주세요. 진행 상황은 아래에 표시돼요.</p></div>
+  <div class="lookup-toast-copy"><strong>조회 요청을 보냈어요</strong><span id="lookup-toast-percent" hidden></span><p>잠시만 기다려 주세요. 진행 상황은 아래에 표시돼요.</p></div>
 </aside>
 <noscript><p class="container notice">고객 청구 화면을 사용하려면 JavaScript를 켜 주세요.</p></noscript>{% endblock %}
 {% block scripts %}<script src="{{ app_root }}{% static 'app.js' %}" defer></script>{% endblock %}

@@ -18,6 +18,11 @@ def tracking_url(tracking):
         "shEndDay":datetime.now(ZoneInfo("Asia/Seoul")).date().isoformat(),"shStatusCd":"","shSendType":""})
 
 
+def order_url(number):
+    return BASE + LIST + "&" + urlencode({"shOrdNo": number, "shBeginDay": "2000-01-01",
+        "shEndDay": datetime.now(ZoneInfo("Asia/Seoul")).date().isoformat(), "shStatusCd": "", "shSendType": ""})
+
+
 def soup(html):
     return BeautifulSoup(html, "html.parser")
 

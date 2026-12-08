@@ -30,6 +30,23 @@ def source():
 
 
 class DomainTests(SimpleTestCase):
+    def test_memo_time_only_fills_missing_structured_time_and_bare_bags_are_counted(self):
+        raw = source()
+        raw["children"][0]["ware_err"] = "작업시간 21시간 36분 // 봉투 100개 사용"
+        for product in raw["products"]:
+            product["work"] = "인쇄스티커 : 52"
+        order = assemble(raw)[0]
+        self.assertEqual((order["memo_work_minutes"], order["opp"]), (1296, 100))
+        self.assertEqual(calculate(order, RULES)["total"], "290400")
+        for product in raw["products"]:
+            product["work"] = "작업시간 : 0"
+        order = assemble(raw)[0]
+        self.assertEqual(order["work"]["작업시간"], "0")
+        self.assertNotIn("memo_work_minutes", order)
+        self.assertTrue(any(issue["kind"] == "memo_work" for issue in review_issues(order, RULES)))
+        self.assertIsNone(packaging("종이봉투 100개 사용")["opp"])
+        self.assertIsNone(packaging("봉투 100개 사용 예정")["opp"])
+
     def test_review_only_targets_billing_decisions_not_general_or_manager_memos(self):
         for memo in ("3개 부족", "3316599518044076553 입고 되면 출고 하기", "도착한 제품이 파손되어 도착하였습니다", "4박스 사용", "10개 박스 사용", "OPP 1봉씩 포장해주세요"):
             with self.subTest(memo=memo):
@@ -289,6 +306,26 @@ class ParserTests(SimpleTestCase):
 
 
 class WorkflowTests(TestCase):
+    def test_review_thumbnail_reads_only_the_matching_order_product(self):
+        batch = self.batch
+        original = batch.source
+        endpoint = f"/bl-cost/api/batches/{batch.pk}/product-image/17974/"
+        matching = "https://cbu01.alicdn.com/matching.jpg"
+        products = [("3311111111111111111", "https://cbu01.alicdn.com/other.jpg"),
+                    (original["products"][0]["order"], matching)]
+        rows = [f'<tr><td><input name="chkPRO"><input name="sOrdValue" value="{number}"></td>'
+                f'<td><img src="{image}"></td>' + "<td></td>" * 9 + "</tr>" for number, image in products]
+        with patch("ledger.views.Jungpan") as jungpan:
+            jungpan.return_value.__enter__.return_value.request.return_value = "<table>" + "".join(rows) + "</table>"
+            response = self.client.get(endpoint, HTTP_X_FORWARDED_PROTO="https")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["image_url"], matching)
+            self.assertEqual(jungpan.return_value.__enter__.return_value.request.call_args.kwargs["data"], {"ORD_SEQ": "17974"})
+            self.assertEqual(self.client.get(endpoint.replace("17974", "unknown"), HTTP_X_FORWARDED_PROTO="https").status_code, 404)
+            jungpan.assert_called_once()
+        batch.refresh_from_db()
+        self.assertEqual(batch.source, original)
+
     def setUp(self):
         self.client.defaults["HTTP_X_FORWARDED_PROTO"] = "https"
         users = get_user_model()
@@ -301,6 +338,24 @@ class WorkflowTests(TestCase):
 
     def post(self, action, **values):
         return self.client.post(f"/api/batches/{self.batch.id}/{action}/", json.dumps({"revision": 0, **values}), content_type="application/json")
+
+    def test_manual_total_discounts_bill_without_changing_work_hours(self):
+        self.batch.orders[0]["work"]["작업시간"] = "21.6"
+        self.batch.save(update_fields=["orders"])
+        edits = {"reviewed": True, "manual_total": "280500", "reason": "작업비 할인"}
+        order_id = self.batch.orders[0]["id"]
+        preview = self.post("preview", order_id=order_id, changes=edits).json()["calculation"]
+        self.assertEqual((preview["automatic_total"], preview["total"], preview["total_charge_hours"]),
+                         ("290400", "280500", "17.6"))
+        response = self.post("edit", order_id=order_id, changes=edits)
+        self.assertEqual(response.status_code, 200, response.content)
+        invoice = response.json()["invoices"][0]
+        self.assertEqual(invoice["manual_total"], "280500")
+        self.assertIn("할인: 9,900원", invoice["message"])
+        self.batch.refresh_from_db()
+        self.assertEqual(self.batch.orders[0]["work"]["작업시간"], "21.6")
+        self.assertEqual(build_rows(self.batch)[BILL][0][25], Decimal("280500"))
+        self.assertEqual(calculate(dict(self.batch.orders[0], manual_total=None), RULES)["total"], "290400")
 
     def test_public_app_opens_and_creates_requests_without_employee_login(self):
         self.client.logout()

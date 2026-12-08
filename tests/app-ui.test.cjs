@@ -28,6 +28,21 @@ function saved(){
     sheet_result:{verified:true,spreadsheet_id:'example',targets:{'청구 입력(내가 입력)':{count:2,rows:[2389,2395],added_rows:[],sheet_id:1907300321}}}};
 }
 
+test('review order number opens Jungpan and the 1688 button copies the raw identifier',async()=>{
+  const r=setup({id:'batch'}),linkSlot=r.element('#review-order'),numberSlot=r.element('#review-shop-orders');
+  for(const slot of [linkSlot,numberSlot])slot.replaceChildren=(...children)=>{slot.children=children;};
+  r.run('let copied; globalThis.navigator={clipboard:{writeText: async value=>{copied=value;}}};');
+  r.run(`state.order={id:'1',jungpan_order:'168830704295',jungpan_url:'https://www.jungpan.com/?shOrdNo=168830704295',
+    shop_orders:['3316584363210002998']}; renderReviewOrder(state.order);`);
+  assert.equal(linkSlot.children[0].target,'_blank');
+  assert.match(linkSlot.children[0].href,/shOrdNo=168830704295$/);
+  await numberSlot.children[0].onclick();
+  assert.equal(r.run('copied'),'3316584363210002998');
+  assert.equal(r.element('#review-copy-status').textContent,'오더넘버를 복사했어요');
+  r.timers.at(-1)();
+  assert.equal(r.element('#review-copy-status').textContent,'');
+});
+
 test('legacy verified saves link to the updated rows instead of claiming new inserts',()=>{
   const r=setup(saved());r.run('renderSheetReceipt()');
   assert.equal(r.element('#sheet-receipt').hidden,false);

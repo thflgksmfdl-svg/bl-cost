@@ -9,8 +9,14 @@ const activeStates=["queued","fetching","approved","saving"];
 const promptedExchangeMonths=new Set();
 let activeExchangeMonth=null;
 let lookupToastTimer;
+let copyToastTimer;
 let progressToast=null;
-function lookupToast(show,title="조회 요청을 보냈어요",detail="잠시만 기다려 주세요. 진행 상황은 아래에 표시돼요.",pending=false){
+function showCopyToast(message=""){
+  clearTimeout(copyToastTimer);
+  const toast=$("#review-copy-status");toast.textContent=message;
+  if(message)copyToastTimer=setTimeout(()=>{toast.textContent="";},2400);
+}
+function lookupToast(show,title="조회 요청을 보냈어요",detail="잠시만 기다려 주세요. 진행 상황은 아래에 표시돼요.",pending=false,percentage=null){
   clearTimeout(lookupToastTimer);
   const toast=$("#lookup-toast"),image=toast.querySelector("img");
   if(show){
@@ -23,6 +29,9 @@ function lookupToast(show,title="조회 요청을 보냈어요",detail="잠시�
   }
   else image.removeAttribute("src");
   toast.hidden=!show;toast.classList.toggle("is-processing",show&&pending);
+  toast.classList.toggle("is-centered",show&&percentage!==null);
+  const percent=$("#lookup-toast-percent");percent.hidden=!show||typeof percentage!=="number";
+  if(!percent.hidden)percent.textContent=`${percentage}%`;
   if(show&&!pending)lookupToastTimer=setTimeout(()=>lookupToast(false),4200);
 }
 function lookupProgress(batch){
@@ -30,7 +39,8 @@ function lookupProgress(batch){
   if(batch.state==="fetching"){
     if(batch.total>0&&batch.progress>=batch.total)return {checking:true,label:"청구 내역 확인 중",title:"청구 내역을 확인하고 있어요",detail:`중판 주문 ${qty(batch.total)}건을 가져왔어요. 중복 주문과 청구 기준을 확인 중이에요.`};
     const detail=batch.total>0?`중판 주문 ${qty(batch.progress)} / ${qty(batch.total)}건을 가져왔어요.`:"먼저 이 BL에 묶인 주문을 찾고 있어요.";
-    return {label:"중판 조회 중",title:"중판 주문을 가져오고 있어요",detail};
+    return {label:"중판 조회 중",title:"중판 주문을 가져오고 있어요",detail,
+      percent:batch.total>0?Math.min(99,Math.round(100*batch.progress/batch.total)):undefined};
   }
   if(["approved","saving"].includes(batch.state))return {label:"공유시트 저장·검산 중",title:"공유시트에 반영하고 있어요",detail:"확정된 청구를 저장하고 금액을 확인 중이에요."};
   return null;
@@ -46,11 +56,15 @@ function renderProgressToast(){
   if(active.length){
     progressToast={scope,pending:true};
     if(active.length===1){
-      const {bl,title,detail}=active[0];
-      lookupToast(true,title,group?`BL ${bl} · ${detail}`:detail,true);
+      const {bl,title,detail,percent}=active[0];
+      lookupToast(true,title,group?`BL ${bl} · ${detail}`:detail,true,percent??"");
     }else{
       const steps=[...new Set(active.map(phase=>phase.label))].join(" · ");
-      lookupToast(true,`BL ${active.length}개를 처리하고 있어요`,steps,true);
+      const allTotalsKnown=!group.missing.length&&batches.every(item=>item.total>0&&item.state!=="queued"&&!excludedBatch(item));
+      const total=allTotalsKnown?batches.reduce((sum,item)=>sum+item.total,0):0;
+      const done=total?batches.reduce((sum,item)=>sum+Math.min(item.progress,item.total),0):0;
+      const count=total&&done<total?`중판 주문 ${qty(done)} / ${qty(total)}건 · `:"";
+      lookupToast(true,`BL ${active.length}개를 처리하고 있어요`,count+steps,true,count?Math.min(99,Math.round(100*done/total)):"");
     }
     return;
   }
@@ -58,18 +72,18 @@ function renderProgressToast(){
   if(!progressToast.pending)return;
   progressToast.pending=false;
   if(group){
-    const needsCheck=group.missing.length+batches.filter(b=>b.exchange_month||excludedBatch(b)||b.summary?.pending||b.summary?.held_count).length;
-    lookupToast(true,"BL 처리가 끝났어요",needsCheck?`확인이 필요한 BL ${needsCheck}개의 상태를 봐 주세요.`:"출고 정산 요약에서 결과를 확인하세요.");
+    const needsCheck=group.missing.length+batches.filter(b=>b.exchange_month||excludedBatch(b)||b.summary?.pending||(b.summary?.held_pending??b.summary?.held_count)).length;
+    lookupToast(true,"BL 처리가 끝났어요",needsCheck?`확인이 필요한 BL ${needsCheck}개의 상태를 봐 주세요.`:"출고 정산 요약에서 결과를 확인하세요.",false,"");
   }else if(batch.exchange_month){
-    lookupToast(true,"환율을 입력해 주세요","중판 조회는 마쳤어요. 환율을 입력하면 정산을 이어갑니다.");
+    lookupToast(true,"환율을 입력해 주세요","중판 조회는 마쳤어요. 환율을 입력하면 정산을 이어갑니다.",false,"");
   }else if(excludedBatch(batch)){
-    lookupToast(true,"처리 내역을 확인해 주세요","공유시트 반영에서 사유와 다시 처리하는 방법을 확인할 수 있어요.");
+    lookupToast(true,"처리 내역을 확인해 주세요","공유시트 반영에서 사유와 다시 처리하는 방법을 확인할 수 있어요.",false,"");
   }else if(batch.summary?.pending){
-    lookupToast(true,"추가 비용 결정을 기다리고 있어요",`아래 목록의 ${batch.summary.pending}건을 확인해 주세요.`);
+    lookupToast(true,"추가 비용 결정을 기다리고 있어요",`아래 목록의 ${batch.summary.pending}건을 확인해 주세요.`,false,"");
   }else if(batch.sheet_result?.verified&&batch.summary?.invoice_count){
-    lookupToast(true,"공유시트 반영이 끝났어요",`확정된 청구 ${batch.summary.invoice_count}건을 저장하고 검산했어요.`);
+    lookupToast(true,"공유시트 반영이 끝났어요",`확정된 청구 ${batch.summary.invoice_count}건을 저장하고 검산했어요.`,false,"");
   }else{
-    lookupToast(true,"조회가 끝났어요",batch.summary?.held_count?"아래 청구 보류 주문을 확인해 주세요.":"아래에서 조회 결과를 확인하세요.");
+    lookupToast(true,"조회가 끝났어요",batch.summary?.held_count?"아래 청구 보류 주문을 확인해 주세요.":"아래에서 조회 결과를 확인하세요.",false,"");
   }
 }
 function node(tag,text,cls){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;}
@@ -91,7 +105,8 @@ async function loadHistory(){
   const list=$("#history-list");
   const rows=batches.map(batch=>{
     const row=node("li"),button=node("button",undefined,"history-row");
-    const status=resolutionLabel(batch)||`${labels[batch.state]}${batch.summary?.held_count?` · 보류 ${batch.summary.held_count}건`:""}`;
+    const pending=batch.summary?.held_pending??batch.summary?.held_count;
+    const status=resolutionLabel(batch)||(batch.review_complete&&batch.summary?.held_completed?`정산 확인 완료 · 수동 확인 ${batch.summary.held_completed}건`:`${labels[batch.state]}${pending?` · 보류 ${pending}건`:""}`);
     button.type="button";
     button.disabled=state.mutating;
     button.onclick=()=>loadBatch(batch.id,{leaveGroup:true,focus:true});
@@ -208,7 +223,7 @@ function renderGroup(){
     status.append(node("span",statusLabel,skipped&&!resolved?"bulk-error":undefined));
     if(resolved)status.append(node("p","자동 정산 합계에서 제외"));
     else if(skipped){if(b.error)status.append(node("p",b.error));status.append(node("p",needsPartialRetry(b)?"BL을 열고 정상 주문 다시 확인을 눌러 주세요.":excludedMessage));}
-    else if(b.summary?.held_count)status.append(node("p",`청구 보류 ${b.summary.held_count}건`));
+    else if(b.summary?.held_count)status.append(node("p",b.summary.held_pending===0?`수동 확인 ${b.summary.held_completed}건 · 청구 제외`:`청구 보류 ${b.summary.held_pending??b.summary.held_count}건`));
     const subtotal=groupAmount(b);
     amount.append(node("strong",subtotal===null?"—":`${subtotal.toLocaleString("ko-KR")}원`));
     if(subtotal!==null)amount.append(node("p",`${b.summary.invoice_count}건`));
@@ -250,12 +265,57 @@ function appendReason(container,reason,hold={}){
   container.append(node("p",hold.row?"공유시트에 이미 기록된 주문입니다.":"같은 오더넘버가 다른 BL에 있습니다."),list);
 }
 function renderHeldOrders(batch){
-  const orders=batch.held_orders||[],list=$("#held-orders");
-  $("#held-orders-section").hidden=!orders.length;$("#held-count").textContent=`${orders.length}건`;list.replaceChildren();
+  const orders=(batch.held_orders||[]).slice().sort((a,b)=>Number(!!a.confirmation)-Number(!!b.confirmation)),list=$("#held-orders");
+  const confirmed=orders.filter(order=>order.confirmation).length;
+  $("#held-orders-section").hidden=!orders.length;$("#held-count").textContent=[orders.length>confirmed?`확인 필요 ${orders.length-confirmed}건`:"",confirmed?`수동 확인 ${confirmed}건`:""].filter(Boolean).join(" · ");list.replaceChildren();
   for(const order of orders){
-    const item=node("li"),reason=node("div");
-    appendReason(reason,order.billing_hold?.reason||"청구 내역을 수동으로 확인해 주세요.",order.billing_hold);
-    item.append(identity(order),reason);list.append(item);
+    const hold=order.billing_hold||{},item=node("li",undefined,"held-card"),header=node("div",undefined,"held-card-heading"),title=node("div");
+    const badge=node("span",order.confirmation?"수동 확인 완료":"확인 필요","badge");
+    if(order.confirmation)badge.dataset.state="saved";
+    title.append(node("h3",order.customer||"고객명 확인 필요"),
+      node("p",hold.bl?(hold.row?"공유시트에 이미 등록된 주문":"다른 BL에 이미 등록된 주문"):(hold.reason||"청구 내역을 확인해 주세요.")));
+    header.append(title,badge);item.append(header);
+    const facts=node("dl",undefined,"order-conflict held-facts");
+    for(const [label,value] of [["1688 오더넘버",hold.order_number||(order.shop_orders||[]).join(", ")],["기등록 BL",hold.bl]]){
+      if(value){const fact=node("div");fact.append(node("dt",label),node("dd",value));facts.append(fact);}
+    }
+    if(hold.row){
+      const row=hold.row,link=node("a",`${row}행 확인 ↗`);
+      const destination=new URL($("#sheet-record-link").href);
+      destination.hash=`gid=1907300321&range=A${row}:AD${row}`;
+      link.href=destination;link.target="_blank";link.rel="noopener noreferrer";
+      const fact=node("div"),value=node("dd");value.append(link);fact.append(node("dt","공유시트"),value);facts.append(fact);
+    }
+    item.append(facts);
+    if(order.confirmation){
+      const record=node("div",undefined,"hold-confirmation"),label=node("div");
+      label.append(node("strong","처리 메모"),node("time",new Date(order.confirmation.at).toLocaleString("ko-KR")));
+      record.append(label,node("p",order.confirmation.memo));item.append(record);
+    }
+    if(order.review_key&&["saved","review"].includes(batch.state)&&!batch.error&&!resolutionLabel(batch)){
+      const details=node("details",undefined,"hold-note"),form=node("form"),button=node("button",order.confirmation?"다시 확인 필요로 표시":"메모 저장 및 확인 완료","quiet");
+      details.append(node("summary",order.confirmation?"확인 완료 되돌리기":"처리 완료 메모"));
+      let textarea;
+      if(!order.confirmation){
+        const field=node("label","처리 결과");
+        textarea=node("textarea");textarea.required=true;textarea.maxLength=500;textarea.rows=2;field.append(textarea);form.append(field);
+      }
+      const error=node("p",undefined,"help");error.setAttribute("role","alert");button.type="submit";form.append(button,error);
+      form.onsubmit=async event=>{
+        event.preventDefault();if(state.mutating||state.lookingUp)return;
+        if(textarea&&!textarea.value.trim()){error.textContent="처리 결과를 입력해 주세요.";return;}
+        state.mutating=true;busy(button,true);
+        try{
+          const result=await api(`/api/batches/${batch.id}/confirm_hold/`,{revision:batch.revision,order_id:order.id,review_key:order.review_key,memo:textarea?.value??""});
+          state.batch=result;
+          if(state.group)state.group.batches=state.group.batches.map(b=>b.id===result.id?result:b);
+          state.mutating=false;renderGroup();render();$("#sheet-state").focus();await loadHistory().catch(()=>{});
+        }catch(e){error.textContent=e.message;}
+        finally{state.mutating=false;busy(button,false);schedule();}
+      };
+      details.append(form);item.append(details);
+    }
+    list.append(item);
   }
 }
 function renderSheetStatus(batch,{loading,checking,processing,sourceFailed}){
@@ -270,6 +330,7 @@ function renderSheetStatus(batch,{loading,checking,processing,sourceFailed}){
   else if(sourceFailed){label="이번 청구 제외";help="중판에서 조회 결과를 확인해 주세요.";}
   else if(batch.error){label="처리 확인 필요";help="아래 사유를 확인한 뒤 다시 시도해 주세요.";}
   else if(batch.state==="saved"&&!canCopy()){label="반영 확인 필요";help="최신 내역·연결 관리에서 시트 다시 동기화를 눌러 주세요.";}
+  else if(batch.review_complete&&summary.held_completed){label="정산 확인 완료";help=`정상 청구 ${summary.invoice_count||0}건 · 수동 확인 ${summary.held_completed}건은 청구에서 제외했습니다.`;}
   else if(count&&!summary.invoice_count&&!summary.pending){label="보류 주문 있음";help=`보류된 주문 ${count}건을 확인해 주세요. 현재 저장할 청구가 없습니다.`;}
   else if(summary.pending){label=canCopy()?"확정 청구 반영 완료":"추가 비용 결정 대기";help=`추가 비용 결정 ${summary.pending}건을 마치면 해당 청구가 갱신됩니다.`;}
   else if(batch.state==="saved"&&summary.invoice_count){label="정상 청구 반영 완료";help=count?`정상 청구 ${summary.invoice_count}건을 검산했습니다. 보류 ${count}건은 청구에서 제외했습니다.`:`청구 ${summary.invoice_count}건을 저장하고 금액을 확인했습니다.`;}
@@ -292,7 +353,7 @@ function render(){
   const sourceFailed=b.state==="error"&&!b.collected_at,resolved=resolutionLabel(b),held=s.held_count||0;
   $("#empty").hidden=true;$("#batch-content").hidden=false;$("#batch-bl").textContent=`BL ${b.bl}`;
   const batchLabel=b.exchange_month?"환율 입력 필요":needsPartialRetry(b)?"정상 주문 재확인 필요":sourceFailed?"조회 실패 · 청구 제외":b.state==="review"?(b.error?"연결 확인 필요":`추가 비용 ${s.pending||0}건 결정`):b.state==="saved"?(!canCopy()?"시트 반영 확인 필요":!s.invoice_count?"청구 없음":labels.saved):labels[b.state];
-  $("#state").textContent=resolved||progress?.label||(held?`${b.state==="saved"&&s.invoice_count?"정상 청구 완료 · ":""}보류 ${held}건`:batchLabel);$("#state").dataset.state=b.state;
+  $("#state").textContent=resolved||progress?.label||(b.review_complete&&s.held_completed?`정산 확인 완료 · 수동 확인 ${s.held_completed}건`:held?`${b.state==="saved"&&s.invoice_count?"정상 청구 완료 · ":""}보류 ${s.held_pending??held}건`:batchLabel);$("#state").dataset.state=b.state;
   $("#batch-partial-link").hidden=!!resolved||!needsPartialRetry(b);
   notice(b.exchange_month?`${b.exchange_month} 환율을 입력하면 조회한 주문으로 정산을 이어갑니다.`:"");notice("","#save-error");
   const exchange=$("#batch-exchange");exchange.hidden=!b.exchange_month;exchange.disabled=state.mutating;exchange.onclick=()=>openExchange(b.exchange_month);
@@ -356,34 +417,71 @@ function renderCompleted(){const orders=state.batch.completed_decisions||[];$("#
 function renderInvoices(){const list=$("#invoices");list.replaceChildren();for(const o of state.batch.invoices||[]){
   const article=node("article",undefined,"invoice-row"),header=node("div",undefined,"invoice-heading"),total=node("div",undefined,"invoice-total");total.append(node("span","최종 청구액 (VAT 포함)"),node("strong",money(o.calculation.total),"invoice-amount"));header.append(identity(o),total);article.append(header);
   const c=o.calculation,breakdown=node("dl",undefined,"invoice-breakdown");for(const [label,value] of [["작업비",c.work_charge],["박스비",c.box_charge],["부피 추가비 (VAT 포함)",c.cbm_charge],["추가시간",c.extra_time_charge],["별도 추가금",c.extra_amount]])if(Number(value)){const part=node("div");part.append(node("dt",label),node("dd",money(value)));breakdown.append(part);}article.append(breakdown);
+  const adjustment=Number(c.total)-Number(c.automatic_total);
+  if(o.manual_total!=null&&adjustment){const part=node("div");part.append(node("dt",adjustment<0?"할인":"청구액 조정"),node("dd",money(adjustment)));breakdown.append(part);}
   const volume=volumeDetails(o);if(volume)article.append(volume);
   const tools=node("div",undefined,"invoice-tools"),details=node("details",undefined,"message-preview"),summary=node("summary","청구 문구 보기"),text=node("textarea");details.hidden=!canCopyInvoice();text.value=o.message;text.readOnly=true;text.rows=7;text.setAttribute("aria-label",`${o.customer} 고객 청구 문구`);details.append(summary,text);
   const actions=node("div",undefined,"invoice-actions"),copy=node("button","청구 문구 복사","primary");copy.type="button";copy.disabled=!canCopyInvoice();copy.onclick=async()=>{if(!canCopyInvoice())return;try{await navigator.clipboard.writeText(o.message);copy.textContent="복사됨";}catch{details.open=true;text.focus();text.select();copy.textContent="선택된 문구를 복사하세요";}};actions.append(copy);
   if(canEdit()){const edit=node("button","비용 수정","quiet");edit.type="button";edit.onclick=()=>openOrder(o);actions.append(edit);}tools.append(details,actions);article.append(tools);list.append(article);
 }}
-function openOrder(o){if(!canEdit())return;state.order=o;state.previewVersion++;const form=$("#review-form");$("#review-title").textContent=o.reviewed?"추가 비용 수정":"추가 비용 결정";$("#review-save").textContent=o.reviewed?"수정 내용 저장":"추가 청구 반영";$("#review-subtitle").textContent=o.customer||"고객명 확인 필요";$("#review-order").textContent=`주문번호 ${o.shop_orders.join(", ")}`;$("#review-amount").textContent=`￥${qty(o.amount)}`;$("#review-base").textContent=o.calculation.ready?money(o.calculation.base):"계산 대기";$("#review-memo").textContent=o.memo||"등록된 입고오류메시지가 없습니다.";$("#review-source-links").replaceChildren(sourceLinks(o));
+function renderReviewOrder(o){
+  const link=node("a",o.jungpan_order);
+  link.href=o.jungpan_url;link.target="_blank";link.rel="noopener noreferrer";
+  $("#review-order").replaceChildren(link);
+  showCopyToast();
+  $("#review-shop-orders").replaceChildren(...o.shop_orders.map(number=>{
+    const button=node("button",number,"text-button");button.type="button";
+    button.setAttribute("aria-label",`1688 오더넘버 ${number} 복사`);
+    button.onclick=async()=>{
+      try{await navigator.clipboard.writeText(number);if(state.order===o)showCopyToast("오더넘버를 복사했어요");}
+      catch{if(state.order===o)showCopyToast("복사하지 못했어요. 번호를 선택해 직접 복사해 주세요.");}
+    };
+    return button;
+  }));
+  const image=$("#review-product-image"),batchId=state.batch.id;
+  image.hidden=true;image.removeAttribute("src");
+  image.onload=()=>{image.hidden=false;};
+  image.onerror=()=>{image.hidden=true;};
+  api(`/api/batches/${batchId}/product-image/${encodeURIComponent(o.id)}/`)
+    .then(({image_url})=>{if(image_url&&state.order===o&&$("#review-dialog").open)image.src=image_url;}).catch(()=>{});
+}
+function openOrder(o){if(!canEdit())return;state.order=o;state.previewVersion++;const form=$("#review-form");$("#review-title").textContent=o.reviewed?"추가 비용 수정":"추가 비용 결정";$("#review-save").textContent=o.reviewed?"수정 내용 저장":"추가 청구 반영";$("#review-subtitle").textContent=o.customer||"고객명 확인 필요";renderReviewOrder(o);$("#review-amount").textContent=`￥${qty(o.amount)}`;$("#review-base").textContent=o.calculation.ready?money(o.calculation.base):"계산 대기";$("#review-memo").textContent=o.memo||"등록된 입고오류메시지가 없습니다.";
   const shared=sharedCostNote(o);$("#review-shared-cost").textContent=shared;$("#review-shared-cost").hidden=!shared;
+  const opp=$("#review-opp-usage");opp.hidden=!o.opp;opp.textContent=o.opp?`OPP 봉투 ${qty(o.opp)}개 사용`:"";
   const volume=volumeDetails(o);$("#review-volume").replaceChildren();$("#review-volume").hidden=!volume;if(volume){volume.open=!o.box_volume.error;$("#review-volume").append(volume);}
   $("#review-question").textContent="추가할 시간·금액만 입력하세요. 청구하지 않는 항목은 0으로 두세요.";const decisions=$("#review-decisions");decisions.replaceChildren();for(const i of correctionIssues(o)){const li=node("li");li.append(node("strong",i.text),node("p",i.action));decisions.append(li);}decisions.hidden=!decisions.childElementCount;
   for(const el of form.elements){if(el.name){el.value=o[el.name]??"";el.disabled=false;el.required=false;}}form.elements.reason.value=o.reason&&o.reason!=="추가 청구 없음"?o.reason:o.memo.slice(0,1000);
   for(const [id,name,show] of [["customer","customer",o.review_issues.some(i=>i.kind==="customer")],["mode","mode",o.review_issues.some(i=>i.kind==="mode")],["opp","opp",o.review_issues.some(i=>i.kind==="quantity")&&/opp|봉투/i.test(o.memo)],["boxes","boxes",(o.box_volume&&o.review_issues.some(i=>i.kind==="cbm"))||(o.review_issues.some(i=>i.kind==="quantity")&&/박스/.test(o.memo))],["free-hours","free_hours_override",o.review_issues.some(i=>i.kind==="free_hours")]]){const el=form.elements[name];$(`#${id}-field`).hidden=!show;el.disabled=!show;el.required=show&&name!=="free_hours_override";}
   const ownsVolume=!o.shared_cost_order||o.shared_cost_primary;
-  $(".cbm-entry").hidden=!ownsVolume;form.elements.cbm.required=ownsVolume;form.elements.cbm.disabled=!ownsVolume;
+  const cbmEntry=$(".cbm-entry");cbmEntry.hidden=!ownsVolume;cbmEntry.open=ownsVolume&&o.review_issues.some(i=>i.kind==="cbm");
+  form.elements.cbm.required=ownsVolume;form.elements.cbm.disabled=!ownsVolume;
   if(ownsVolume&&!o.cbm_override&&o.review_issues.some(i=>i.kind==="cbm"))form.elements.cbm.value="";
-  $("#review-decline").hidden=!canDecline(o);$("#review-error").textContent="";preview(ownsVolume&&form.elements.cbm.value===""?{ready:false,error:"주문건 전체 CBM을 입력해 주세요."}:o.calculation);$("#review-dialog").showModal();
+  $("#manual-total-details").open=o.manual_total!=null;
+  $("#review-decline").hidden=!canDecline(o)||o.manual_total!=null;$("#review-error").textContent="";preview(ownsVolume&&form.elements.cbm.value===""?{ready:false,error:"주문건 전체 CBM을 입력해 주세요."}:o.calculation);$("#review-dialog").showModal();
 }
 function changes(){const out={reviewed:true};for(const el of $("#review-form").elements)if(el.name&&!el.disabled)out[el.name]=el.value;return out;}
 function previewHours(c,pending=false){
   $("#review-hours").setAttribute("aria-busy",String(pending));
   const actual=c.actual_hours??state.order?.actual_hours;
-  for(const [id,value] of [["actual",actual],["free",c.ready?c.free_hours:null],["charge",c.ready?c.total_charge_hours:null]])$(`#review-${id}-hours`).textContent=value!=null?`${qty(value)}시간`:pending?"계산 중…":"계산 대기";
-  $("#review-hours-detail").textContent=c.ready?(Number(c.total_charge_hours)===0&&Number(c.base_charge_hours)+Number(c.extra_hours)>0?"전체 청구 면제 적용":`${Number(c.base_charge_hours)<Number(c.charge_hours)?"작업비 면제 적용":"무료시간 차감 후"} ${qty(c.base_charge_hours)}시간 + 추가 ${qty(c.extra_hours)}시간`):"";
+  const fromMemo=state.order?.memo_work_minutes!=null;
+  $("#review-work-source").hidden=!fromMemo;
+  function duration(value){
+    const minutes=Math.round(Number(value)*60);
+    return fromMemo&&minutes%60&&Math.abs(Number(value)*60-minutes)<1e-7?`${Math.floor(minutes/60)}시간 ${minutes%60}분`:`${qty(value)}시간`;
+  }
+  for(const [id,value] of [["actual",actual],["free",c.ready?c.free_hours:null],["charge",c.ready?c.total_charge_hours:null]])$(`#review-${id}-hours`).textContent=value!=null?duration(value):pending?"계산 중…":"계산 대기";
+  $("#review-hours-detail").textContent=c.ready?(Number(c.total_charge_hours)===0&&Number(c.base_charge_hours)+Number(c.extra_hours)>0?"전체 청구 면제 적용":`${Number(c.base_charge_hours)<Number(c.charge_hours)?"작업비 면제 적용":"무료시간 차감 후"} ${duration(c.base_charge_hours)} + 추가 ${duration(c.extra_hours)}`):"";
 }
 function preview(c){previewHours(c);for(const [id,key] of [["base","work_box_charge"],["time","extra_time_charge"],["extra","additional_amount"],["total","total"]])$(`#preview-${id}`).textContent=c.ready?money(c[key]):"계산 대기";
+  const manual=$("#manual-total").value;
+  const adjusted=$("#preview-manual-total");adjusted.hidden=!c.ready||!manual;
+  adjusted.textContent=adjusted.hidden?"":`자동 계산 ${money(c.automatic_total)} · 직접 입력 적용 ${money(c.total)}`;
+  if(state.order)$("#review-decline").hidden=!canDecline(state.order)||state.order.manual_total!=null||!!manual;
   $("#review-base").textContent=c.ready?money(c.work_box_charge):"계산 대기";
   $("#extra-amount").value=c.ready?Number(c.additional_amount).toLocaleString("ko-KR",{maximumFractionDigits:0}):"계산 대기";
   $("#extra-amount-detail").textContent=c.ready?`CBM ${money(c.cbm_charge)} + 기타 ${money(c.extra_amount)}`:"";
   $("#cbm-summary").textContent=c.ready?`초과 ${cbmQty(c.cbm_excess)} CBM · ${money(c.cbm_charge)} (VAT 포함)`:c.error||"계산 대기";
+  $("#cbm-folded-fee").textContent=c.ready?`${money(c.cbm_charge)} (VAT 포함)`:"계산 대기";
   const volume=$("#review-volume .cbm-rule");if(volume)volume.textContent=volumeRule(c);$("#review-included").hidden=!(c.ready&&Number(c.box_charge));$("#review-included").textContent=c.ready&&Number(c.box_charge)?`초과 박스비 ${money(c.box_charge)} 포함 · 추가금에 다시 더하지 마세요.`:"";}
 async function action(name,data={}){
   if(state.mutating||state.lookingUp)throw Error("앞선 처리가 끝나면 다시 시도해 주세요.");
@@ -410,7 +508,7 @@ $("#lookup-form").onsubmit=async e=>{
   if(!bls.length){help.textContent="조회할 BL 번호를 입력해 주세요.";return;}
   if(bls.length>30){help.textContent="BL은 한 번에 최대 30줄까지 입력할 수 있습니다.";return;}
   clearTimeout(state.timer);promptedExchangeMonths.clear();++state.detailRequest;state.lookingUp=true;progressToast=null;busy(button,true);
-  lookupToast(true,"조회 요청을 보내고 있어요","잠시 후 중판 조회 진행 상황이 표시돼요.",true);
+  lookupToast(true,"조회 요청을 보내고 있어요","잠시 후 중판 조회 진행 상황이 표시돼요.",true,"");
   help.textContent="중판 조회를 요청하고 있습니다.";
   try{
     if(bls.length===1){
@@ -452,7 +550,7 @@ $("#exchange-form").onsubmit=async event=>{
   if(selected&&state.batch===selected&&state.group===group)await loadBatch(selected.id);
   schedule();promptForExchange();
 };
-$("#close-dialog").onclick=()=>$("#review-dialog").close();$("#review-dialog").addEventListener("cancel",e=>{if(state.mutating)e.preventDefault();});$("#review-dialog").addEventListener("close",()=>{clearTimeout(state.previewTimer);state.previewVersion++;if(["approved","saving"].includes(state.batch.state))render();schedule();});
+$("#close-dialog").onclick=()=>$("#review-dialog").close();$("#review-dialog").addEventListener("cancel",e=>{if(state.mutating)e.preventDefault();});$("#review-dialog").addEventListener("close",()=>{showCopyToast();clearTimeout(state.previewTimer);state.previewVersion++;if(["approved","saving"].includes(state.batch.state))render();schedule();});
 $("#review-form").oninput=()=>{clearTimeout(state.previewTimer);preview({ready:false,error:"입력한 값으로 계산 중입니다."});previewHours({ready:false},true);const version=++state.previewVersion;state.previewTimer=setTimeout(async()=>{try{const r=await api(`/api/batches/${state.batch.id}/preview/`,{revision:state.batch.revision,order_id:state.order.id,changes:changes()});if(version===state.previewVersion){preview(r.calculation);$("#review-error").textContent="";}}catch(e){if(version===state.previewVersion){preview({ready:false,error:e.message});$("#review-error").textContent=e.message;}}},350);};
 $("#manual-add-button").onclick=()=>{if(!canEdit())return;$("#manual-batch").textContent=`BL ${state.batch.bl} 정산에 추가`;$("#manual-number").value="";$("#manual-error").textContent="";$("#manual-dialog").showModal();};
 $("#manual-close").onclick=()=>$("#manual-dialog").close();$("#manual-dialog").addEventListener("cancel",e=>{if(state.mutating)e.preventDefault();});$("#manual-dialog").addEventListener("close",schedule);

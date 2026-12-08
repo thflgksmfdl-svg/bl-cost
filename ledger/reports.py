@@ -116,7 +116,7 @@ def build_report(source, batches, previous=None):
         differences = []
         verification = "미대조"
         try:
-            original = summarize(assemble(batch.source), {})
+            original = summarize(assemble(batch.source, memo_fallback=any("memo_work_minutes" in order for order in batch.orders)), {})
             same = summary["orders"] == original["orders"] and summary["products"] == original["products"] and all(decimal(summary["work"].get(k, 0)) == decimal(original["work"].get(k, 0)) for k in WORK)
             complete = {str(c["seq"]) for c in batch.source["children"]} == {str(p["child_seq"]) for p in batch.source["products"]}
             verification = "원본·DB 일치" if same and complete else "확인 필요"

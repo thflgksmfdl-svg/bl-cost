@@ -60,6 +60,8 @@ def review_issues(order, rules):
         add("cbm", "주문건 전체 CBM을 직접 확인해 주세요", "전체 CBM을 입력하면 무료 3CBM 초과분만 VAT 포함 금액으로 계산합니다.")
     if order.get("opp"):
         add("opp", f"opp 봉투 {order['opp']}개 사용", "추가 청구할 시간 또는 금액을 정하세요. 추가하지 않으면 두 항목을 0으로 두세요.")
+    if order.get("memo_work_issue"):
+        add("memo_work", order["memo_work_issue"], "중판 상품의 작업 기록을 확인해 주세요. 메모 시간은 자동으로 더하지 않습니다.")
     if re.search(r"비용|청구|받아야|유료|추가\s*(?:금액|요금|작업비)", memo):
         add("cost", "입고오류메시지에 별도 비용 안내가 있습니다", "원문의 비용을 추가 청구시간 또는 별도 추가금액에 반영하세요. 이미 기본 청구에 포함됐다면 0으로 두세요.")
     instructions = re.search(r"해주세요|해\s*주세요|사용\s*예정|요청사항", memo)
@@ -177,6 +179,10 @@ def packaging(memo):
             continue
         patterns = [rf"(\d+)\s*(?:개\s*)?{word}\s*(?:사용)?", rf"{word}\s*(?:사용)?\s*(\d+)\s*(?:개)?"]
         values = [int(m.group(1)) for pat in patterns for m in re.finditer(pat, memo, re.I)]
+        if key == "opp":
+            bags = r"(?:\bOPP\s*)?봉투"
+            bag_patterns = [rf"(?<![\d.])(\d+)\s*개\s*{bags}\s*사용", rf"(?<![\w]){bags}\s*(\d+)\s*개\s*사용"]
+            values.extend(int(m.group(1)) for pattern in bag_patterns for m in re.finditer(pattern, memo, re.I))
         if values and len(set(values)) == 1:
             out[key] = values[0]
     if out["box_volume"] and not out["box_volume"]["error"]:
@@ -211,7 +217,17 @@ def split_amounts(products, by_child):
     return split
 
 
-def assemble(source):
+def memo_work(memo):
+    entries = [part.strip() for part in re.split(r"/+|\n|;", memo) if "작업시간" in part]
+    if not entries:
+        return None, False
+    match = re.fullmatch(r"작업시간\s*[:：]?\s*(\d{1,4})\s*시간(?:\s*(\d{1,2})\s*분)?", entries[0])
+    if len(entries) != 1 or not match or int(match[2] or 0) >= 60:
+        return None, True
+    return int(match[1]) * 60 + int(match[2] or 0), False
+
+
+def assemble(source, *, memo_fallback=True):
     by_child = {str(c["seq"]): c for c in source["children"]}
     if len(by_child) != len(source["children"]) or not by_child:
         raise DataError("하위 주문 목록이 비어 있거나 중복되었습니다.")
@@ -282,6 +298,19 @@ def assemble(source):
         match = next(number for number, owners in shop_owners.items() if len(owners) > 1)
         raise DataError(f"1688 오더넘버 {match}이 한 BL의 여러 중판 주문에 있어, 중복 청구 방지를 위해 정산을 보류했습니다.")
     for o in grouped.values():
+        if memo_fallback:
+            minutes, unclear = memo_work(o["memo"])
+            recorded = o["work"].get("작업시간")
+            if minutes is not None and ("shared_cost_order" in o or len(o["shop_orders"]) != 1
+                    or any(len(shop_owners[number]) > 1 for number in o["shop_orders"])):
+                unclear = True
+            elif minutes is not None and recorded is None:
+                o["memo_work_minutes"] = minutes
+                o["work"]["작업시간"] = str(Decimal(minutes) / 60)
+            elif minutes is not None and Decimal(recorded) * 60 != minutes:
+                unclear = True
+            if unclear:
+                o["memo_work_issue"] = "메모의 작업시간을 주문서 기록과 대조해 주세요."
         if any(len(shop_owners[n]) > 1 for n in o["shop_orders"]):
             o["warnings"].append("같은 1688 오더넘버가 다른 하위 주문에도 있습니다. 무료시간 적용 단위를 확인해 주세요.")
             o["review_required"] = True
@@ -318,6 +347,8 @@ def calculate(order, rules):
         vat = decimal(rules["vat"], maximum=Decimal("1"))
         hourly = decimal(rules["hourly"])
         work = base_charge_hours * hourly * (1 + vat)
+        if "memo_work_minutes" in order and not order.get("waive_work"):
+            work = max(Decimal(0), Decimal(order["memo_work_minutes"]) - free * 60) * hourly * (1 + vat) / 60
         extra_time = extra_hours * hourly * (1 + vat)
         boxes = decimal(order.get("boxes") or 0)
         excess = max(Decimal("0"), boxes - decimal(rules["free_boxes"]))
@@ -327,6 +358,7 @@ def calculate(order, rules):
         cbm_charge = (cbm_excess * Decimal("10000") * (1 + vat)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
         base = work + box_charge + cbm_charge
         total = base + extra_time + extra_amount
+        automatic_total = (total / 10).to_integral_value(rounding=ROUND_DOWN) * 10
         if order.get("manual_total") is not None:
             total = decimal(order["manual_total"])
         if order.get("waive_total"):
@@ -344,7 +376,8 @@ def calculate(order, rules):
                 "work_box_charge": str(work + box_charge), "additional_amount": str(cbm_charge + extra_amount),
                 "work_charge": str(work), "extra_time_charge": str(extra_time), "box_excess": str(excess),
                 "box_charge": str(box_charge), "cbm": str(cbm), "cbm_excess": str(cbm_excess), "cbm_charge": str(cbm_charge), "base": str(base),
-                "extra_amount": str(extra_amount), "total": str(total), "cost": str(cost.quantize(Decimal("1"), rounding=ROUND_HALF_UP)),
+                "extra_amount": str(extra_amount), "total": str(total), "automatic_total": str(automatic_total),
+                "cost": str(cost.quantize(Decimal("1"), rounding=ROUND_HALF_UP)),
                 "margin": str((total - cost).quantize(Decimal("1"), rounding=ROUND_HALF_UP))}
     except (DataError, KeyError, IndexError):
         return {"ready": False, "error": "계산에 필요한 주문정보·규칙·단가를 확인해 주세요."}
@@ -396,6 +429,12 @@ def invoice_message(order, rules):
         lines.append(f"- 별도 추가 청구시간 {q(order['extra_hours'])}시간: {decimal(c['extra_time_charge']):,.0f}원")
     if decimal(order["extra_amount"]):
         lines.append(f"- 별도 추가금액: {decimal(order['extra_amount']):,.0f}원")
+    if order.get("manual_total") is not None and not order.get("waive_total"):
+        difference = decimal(c["automatic_total"]) - decimal(c["total"])
+        if difference > 0:
+            lines.append(f"- 할인: {difference:,.0f}원 (VAT 포함)")
+        elif difference < 0:
+            lines.append(f"- 청구액 조정: +{-difference:,.0f}원 (VAT 포함)")
     if order["reason"] and (decimal(order["extra_hours"]) or decimal(order["extra_amount"]) or order.get("manual_total") is not None or order.get("waive_work")):
         lines.append(f"- 안내: {order['reason']}")
     if order.get("waive_work"):

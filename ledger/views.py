@@ -5,6 +5,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from django.db import transaction
+from django.core.cache import cache
 from django.http import JsonResponse
 from django.shortcuts import redirect, render
 from django.utils import timezone
@@ -13,11 +14,12 @@ from django.views.decorators.http import require_GET, require_POST, require_http
 from django.views.csrf import csrf_failure as csrf_failure_page
 
 from .domain import (DataError, JUNGPAN_NUMBER, MONTH_FORMAT, RANDOM_BL_PREFIX, MissingExchangeRate,
-                     calculate, decimal, summarize, review_issues, invoice_message, settlement_month, volume_issue)
+                     calculate, decimal, fingerprint, summarize, review_issues, invoice_message, settlement_month, volume_issue)
 from .models import Audit, Batch, MonthlyExchangeRate, ReportSnapshot
 from .reports import queue_reports
 from .sheets import Sheets
-from .jungpan import tracking_url
+from .jungpan import Jungpan, order_url, tracking_url
+from .receiving import PRODUCT_PATH, parse_products as parse_product_images
 from .manual_orders import order_number
 
 
@@ -63,6 +65,22 @@ def can_resolve_manually(batch):
             and not exchange_month(batch) and batch.manual_lookup.get("state") not in ("queued", "fetching"))
 
 
+HOLD_REVIEW_ACTION = "보류 주문 수동 확인"
+
+
+def hold_review_key(order):
+    hold = order["billing_hold"]
+    return fingerprint([order["id"], order["jungpan_order"], hold.get("order_number"), hold.get("bl"), hold.get("row")])
+
+
+def hold_reviews(batch):
+    reviews = {}
+    for entry in batch.audit_set.filter(action=HOLD_REVIEW_ACTION).order_by("-pk").values("detail", "created_at"):
+        detail = entry["detail"]
+        reviews.setdefault(detail["key"], {**detail, "at": entry["created_at"].isoformat()})
+    return reviews
+
+
 def serialized(batch, detail=False):
     receipt = batch.sheet_result
     settled = batch.state == "saved" and receipt.get("verified") and receipt.get("synced_revision", batch.revision) == batch.revision
@@ -74,16 +92,29 @@ def serialized(batch, detail=False):
     data["collected_at"] = batch.collected_at.isoformat() if batch.collected_at else None
     if batch.orders:
         data["summary"] = summarize(batch.orders, batch.rules)
+    held = [order for order in batch.orders if order.get("billing_hold")]
+    reviews = hold_reviews(batch) if held else {}
+    completed_holds = sum(bool(reviews.get(hold_review_key(order), {}).get("memo")) for order in held)
+    if held:
+        data["summary"].update(held_completed=completed_holds, held_pending=len(held)-completed_holds)
+    data["review_complete"] = bool(settled and not batch.error and not batch.manual_resolution
+                                   and not data["summary"].get("pending") and completed_holds == len(held))
     if detail:
         decisions, completed, invoices, manual_orders, held_orders = [], [], [], [], []
         for order in batch.orders:
             if order.get("billing_hold"):
-                held_orders.append({key: order[key] for key in ("id", "customer", "jungpan_order", "shop_orders", "billing_hold") if key in order})
+                key = hold_review_key(order)
+                review = reviews.get(key)
+                held_orders.append({**{field: order[field] for field in ("id", "customer", "jungpan_order", "shop_orders", "billing_hold")},
+                                    "review_key": key, "confirmation": review if review and review.get("memo") else None})
                 continue
             o = {k:v for k,v in order.items() if k in {"id","customer","jungpan_order","shop_orders","trackings","mode","amount","memo","opp","boxes","cbm","box_volume","cbm_override","extra_hours","extra_amount","reason","free_hours_override","reviewed","manual_added","shared_cost_order","shared_cost_primary","shared_order_count"}}
             issues = review_issues(order, batch.rules)
             c=calculate(order,batch.rules)
+            o["manual_total"] = order.get("manual_total")
+            o["memo_work_minutes"] = order.get("memo_work_minutes")
             o.update(actual_hours=order["work"].get("작업시간", "0"), review_issues=issues,calculation=c,
+                jungpan_url=order_url(order["jungpan_order"]),
                 source_links=[{"tracking":t,"url":tracking_url(t)} for t in order["trackings"] if str(t).strip()])
             if order.get("manual_added"):
                 manual_orders.append(o)
@@ -316,6 +347,31 @@ def batch_detail(request, pk):
         return JsonResponse({"error": "조회 이력이 없습니다."}, status=404)
 
 
+@never_cache
+@require_GET
+def batch_product_image(request, pk, order_id):
+    batch = Batch.objects.filter(pk=pk).only("source", "orders").first()
+    order = next((o for o in batch.orders if o["id"] == order_id and not o.get("billing_hold")), None) if batch else None
+    if not order:
+        return JsonResponse({"image_url": ""}, status=404)
+    child = next((c for c in batch.source.get("children", []) if c["number"] == order["jungpan_order"]), None)
+    if not child:
+        return JsonResponse({"image_url": ""}, status=404)
+
+    cache_key = f"billing-image:{pk}:{order_id}"
+    url = cache.get(cache_key)
+    if url is None:
+        try:
+            with Jungpan() as upstream:
+                upstream.login()
+                products = parse_product_images(upstream.request("POST", PRODUCT_PATH, data={"ORD_SEQ": child["seq"]}))
+        except DataError:
+            return JsonResponse({"image_url": ""}, status=503)
+        url = next((p["reference"] for p in products if p["order1688"] in order["shop_orders"] and p["reference"]), "")
+        cache.set(cache_key, url, 300)
+    return JsonResponse({"image_url": url})
+
+
 def edited_order(order, changes, require_reason=True):
     if order.get("billing_hold"):
         raise DataError("보류된 주문은 청구하거나 수정할 수 없습니다.")
@@ -398,6 +454,23 @@ def batch_action(request, pk, action):
                 raise DataError("수동 완료 표시를 되돌린 뒤 다시 시도해 주세요.")
             if batch.manual_lookup.get("state") in ("queued", "fetching"):
                 raise DataError("수동 주문 조회가 진행 중입니다. 완료 후 다시 시도해 주세요.")
+            if action == "confirm_hold":
+                if batch.state not in ("saved", "review") or batch.error:
+                    raise DataError("정산 처리가 끝난 뒤 보류 주문을 확인해 주세요.")
+                order = next((o for o in batch.orders if o["id"] == data.get("order_id") and o.get("billing_hold")), None)
+                if not order or data.get("review_key") != hold_review_key(order):
+                    raise DataError("보류 사유가 바뀌었습니다. 최신 주문을 다시 확인해 주세요.")
+                key = hold_review_key(order)
+                memo = data.get("memo")
+                if not isinstance(memo, str) or len(memo.strip()) > 500:
+                    raise DataError("처리 메모를 500자 안으로 입력해 주세요.")
+                previous = hold_reviews(batch).get(key, {}).get("memo")
+                if bool(previous) == bool(memo.strip()):
+                    raise DataError("확인 상태가 바뀌었거나 처리 메모가 비어 있습니다.")
+                Audit.objects.create(batch=batch, actor=actor, action=HOLD_REVIEW_ACTION,
+                                     detail={"key": key, "memo": memo.strip(), "hold": order["billing_hold"],
+                                             "order_id": order["id"]})
+                return JsonResponse(serialized(batch, True))
             if exchange_month(batch) and action in ("edit", "sync", "approve", "retry"):
                 raise DataError("이 BL의 월별 환율을 입력한 뒤 정산을 진행해 주세요.")
             if action == "manual_add":
