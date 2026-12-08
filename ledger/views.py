@@ -12,7 +12,8 @@ from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_POST, require_http_methods
 from django.views.csrf import csrf_failure as csrf_failure_page
 
-from .domain import DataError, MissingExchangeRate, calculate, decimal, summarize, review_issues, invoice_message, volume_issue
+from .domain import (DataError, JUNGPAN_NUMBER, MONTH_FORMAT, RANDOM_BL_PREFIX, MissingExchangeRate,
+                     calculate, decimal, summarize, review_issues, invoice_message, settlement_month, volume_issue)
 from .models import Audit, Batch, MonthlyExchangeRate, ReportSnapshot
 from .reports import queue_reports
 from .sheets import Sheets
@@ -39,23 +40,20 @@ def payload(request):
 
 def validate_bl(value):
     bl = str(value).strip()
-    if not re.fullmatch(r"20[0-9]{10}", bl):
-        raise DataError("12자리 BL 번호를 입력해 주세요.")
-    try:
-        datetime.strptime(bl[:8], "%Y%m%d")
-    except ValueError:
-        raise DataError("BL 앞 8자리의 날짜를 확인해 주세요.") from None
+    if not re.fullmatch(JUNGPAN_NUMBER, bl):
+        raise DataError("기존 BL 또는 1688로 시작하는 12자리 BL 번호를 입력해 주세요.")
+    if not bl.startswith(RANDOM_BL_PREFIX):
+        try:
+            datetime.strptime(bl[:8], "%Y%m%d")
+        except ValueError:
+            raise DataError("BL 앞 8자리의 날짜를 확인해 주세요.") from None
     return bl
 
 
-def batch_month(bl):
-    return f"{bl[:4]}-{bl[4:6]}"
-
-
 def exchange_month(batch):
-    month = batch_month(batch.bl)
+    month = settlement_month(batch.bl, batch.source)
     if (not batch.manual_resolution and batch.state in ("review", "error") and batch.orders
-            and batch.collected_at and batch.error == str(MissingExchangeRate(month))):
+            and batch.collected_at and month and batch.error == str(MissingExchangeRate(month))):
         return month
     return None
 
@@ -254,13 +252,19 @@ def exchange_rates(request):
             raise DataError("환율을 적용할 BL을 선택해 주세요.")
         bls = {validate_bl(bl) for bl in values}
         month = data.get("month")
-        if any(batch_month(bl) != month for bl in bls):
-            raise DataError("입력한 월과 BL의 정산 월이 일치해야 합니다.")
+        if not isinstance(month, str) or not re.fullmatch(MONTH_FORMAT, month):
+            raise DataError("환율을 적용할 월을 확인해 주세요.")
         raw_rate = data.get("rate")
         if not isinstance(raw_rate, str) or not re.fullmatch(r"[0-9]{1,7}(?:\.[0-9]{1,6})?", raw_rate.strip()):
             raise DataError("1위안당 원화 환율을 숫자로 입력해 주세요. 소수점 여섯 자리까지 입력할 수 있습니다.")
         rate = decimal(raw_rate, minimum=Decimal("0.000001"), maximum=Decimal("1000000"))
         selected = Batch.objects.filter(bl__in=bls).order_by("bl")
+
+        def check_months(batches):
+            months = {settlement_month(bl) for bl in bls}
+            months.update(settlement_month(batch.bl, batch.source) for batch in batches)
+            if months - {None, month}:
+                raise DataError("입력한 월과 BL의 정산 월이 일치해야 합니다.")
 
         def already_applied(batches):
             for batch in batches:
@@ -271,6 +275,7 @@ def exchange_rates(request):
             return JsonResponse({"error": "환율 입력을 기다리는 BL이 없습니다. 정산 상태를 다시 확인해 주세요."}, status=409)
 
         initial = list(selected)
+        check_months(initial)
         if not any(exchange_month(batch) for batch in initial):
             return already_applied(initial)
         # Sheet reads do not need to hold locks on the selected BLs.
@@ -279,7 +284,8 @@ def exchange_rates(request):
         actor = request.user if request.user.is_authenticated else None
         with transaction.atomic():
             locked = list(selected.select_for_update())
-            waiting = [batch for batch in locked if exchange_month(batch)]
+            check_months(locked)
+            waiting = [batch for batch in locked if exchange_month(batch) == month]
             if not waiting:
                 return already_applied(locked)
             if manual:
@@ -437,7 +443,10 @@ def batch_action(request, pk, action):
             elif action == "rules":
                 if batch.state not in ("review", "saved"):
                     raise DataError("검토 중인 초안에서만 규칙을 불러올 수 있습니다.")
-                batch.rules = Sheets().rules(batch_month(batch.bl))
+                month = settlement_month(batch.bl, batch.source)
+                if not month:
+                    raise DataError("중판 묶음 BL의 등록일을 확인해 주세요.")
+                batch.rules = Sheets().rules(month)
                 batch.summary = summarize(batch.orders, batch.rules)
                 batch.queue_sync(actor)
                 Audit.objects.create(batch=batch, actor=actor, action="청구규칙 갱신", detail={"version": batch.rules["version"]})

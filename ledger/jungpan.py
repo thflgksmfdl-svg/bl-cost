@@ -1,13 +1,13 @@
 import os
 import re
 import time
-from datetime import datetime
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 from urllib.parse import urlencode
 
 import httpx
 from bs4 import BeautifulSoup
-from .domain import DataError
+from .domain import DataError, JUNGPAN_NUMBER, RANDOM_BL_PREFIX
 
 BASE = "https://www.jungpan.com"
 LIST = "/Admin/1688/Order_L.asp?gMnu1=123&gMnu2=12302"
@@ -47,7 +47,16 @@ def parse_parent(html, bl):
         raise DataError("묶음 BL의 하위 주문을 찾지 못했습니다. 단독 주문번호와 BL을 구분해 주세요.")
     if len({c["seq"] for c in children}) != len(children):
         raise DataError("하위 주문 목록이 중복되어 수집을 중단했습니다.")
-    return seq, children
+    registered_date = None
+    if bl.startswith(RANDOM_BL_PREFIX):
+        registered = re.search(r"\bI\s*:\s*([0-9]{4}-[0-9]{2}-[0-9]{2})\b", cells[11].get_text(" ", strip=True))
+        try:
+            registered_date = date.fromisoformat(registered[1]).isoformat() if registered else None
+        except ValueError:
+            pass
+        if not registered_date:
+            raise DataError("중판에서 묶음 BL의 등록일을 확인할 수 없습니다. 등록일을 확인한 뒤 다시 조회해 주세요.")
+    return seq, children, registered_date
 
 
 def parse_products(html):
@@ -151,7 +160,7 @@ class Jungpan:
             checkbox = row.select_one('input[name="chkORD_SEQ"]')
             if not checkbox or len(cells) != 13:
                 continue
-            match = re.search(r"\b20\d{10}\b", cells[1].get_text(" ", strip=True))
+            match = re.search(rf"\b{JUNGPAN_NUMBER}\b", cells[1].get_text(" ", strip=True))
             if match and (len(number) != 12 or match[0] == number):
                 candidates.append({"seq": checkbox["value"], "number": match[0]})
         if not candidates or len(candidates) > 20:
@@ -172,7 +181,7 @@ class Jungpan:
 
     def collect(self, bl, checkpoint=lambda data, done, total: None, cached=None):
         self.login()
-        seq, specs = parse_parent(self.search(bl), bl)
+        seq, specs, registered_date = parse_parent(self.search(bl), bl)
         products = parse_products(self.request("POST", "/Admin/1688/Order_Pro_V_Data.asp", data={"ORD_SEQ": seq}))
         valid = {c["seq"]: c for c in specs}
         children = {c["seq"]: {k:v for k,v in c.items() if k != "manager_memo"}
@@ -180,8 +189,11 @@ class Jungpan:
         total = len(specs)
 
         def snapshot():
-            return {"bl": bl, "parent_seq": seq, "products": products,
-                    "children": [children[s["seq"]] for s in specs if s["seq"] in children]}
+            result = {"bl": bl, "parent_seq": seq, "products": products,
+                      "children": [children[s["seq"]] for s in specs if s["seq"] in children]}
+            if registered_date:
+                result["registered_date"] = registered_date
+            return result
 
         if len(children) == total:
             result = snapshot()

@@ -3,16 +3,16 @@ from datetime import datetime
 
 from django.utils import timezone
 
-from .domain import DataError, assemble, source_fingerprint, summarize
+from .domain import DataError, JUNGPAN_NUMBER, RANDOM_BL_PREFIX, assemble, source_fingerprint, summarize
 from .jungpan import Jungpan
 from .models import Audit, Batch
 
 
 def order_number(value):
-    if not isinstance(value, str) or not re.fullmatch(r"(?:20\d{10}|\d{15,25})", value.strip()):
+    if not isinstance(value, str) or not re.fullmatch(rf"{JUNGPAN_NUMBER}|[0-9]{{15,25}}", value.strip()):
         raise DataError("중판 주문번호 12자리 또는 1688 오더넘버를 입력해 주세요.")
     value = value.strip()
-    if len(value) == 12:
+    if len(value) == 12 and not value.startswith(RANDOM_BL_PREFIX):
         try:
             datetime.strptime(value[:8], "%Y%m%d")
         except ValueError:

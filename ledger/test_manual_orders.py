@@ -22,8 +22,8 @@ def addition():
     return {"children": raw["children"], "products": raw["products"]}
 
 
-def child_html():
-    cells = ['<input name="chkORD_SEQ" value="19001">', '202611300001', '', '회원', '쿠팡로켓그로스<br>수동 추가 고객', '', '', '16 / 16<br>￥ 2000<br>￥ 1958', '', '', '', '', '']
+def child_html(number="202611300001"):
+    cells = ['<input name="chkORD_SEQ" value="19001">', number, '', '회원', '쿠팡로켓그로스<br>수동 추가 고객', '', '', '16 / 16<br>￥ 2000<br>￥ 1958', '', '', '', '', '']
     return '<table id="orderTable"><tr>'+''.join(f'<td>{v}</td>' for v in cells)+'</tr></table><input id="WareErrMemo19001" value="OPP 300개 사용"><input id="AdmMemo19001" value=""><select id="BoxCnt19001"><option value="0" selected>0</option></select>'
 
 
@@ -33,18 +33,21 @@ def product_html(order="3390000000000000001", child="19001"):
 
 class ManualParserTests(SimpleTestCase):
     def test_numbers_are_text_and_must_be_exact_identifiers(self):
-        for value in ("202611300001", "3390000000000000001"):
+        for value in ("202611300001", "168812219111", "3390000000000000001"):
             self.assertEqual(order_number(" "+value+" "), value)
         for value in (None, 3390000000000000001, "202613300001", "331e10", "=1234", "", "20261130", "202611300001 OR 1=1"):
             with self.subTest(value=value), self.assertRaises(DataError):
                 order_number(value)
 
     def test_shop_search_uses_the_real_shop_order_field_and_collects_whole_child(self):
-        for number in ("202611300001", "3390000000000000001"):
-            with self.subTest(number=number), Jungpan() as jp, patch.object(jp, "login"), patch.object(jp, "request", side_effect=[child_html(), product_html()]) as request:
+        for number in ("202611300001", "168812219111", "3390000000000000001"):
+            listing = child_html(number) if len(number) == 12 else child_html()
+            with self.subTest(number=number), Jungpan() as jp, patch.object(jp, "login"), patch.object(jp, "request", side_effect=[listing, product_html()]) as request:
                 raw = jp.collect_order(number)
                 params = request.call_args_list[0].kwargs["data"]
                 self.assertEqual(params["shOrdNo" if len(number)==12 else "shChOrdNo"], number)
+                if len(number) == 12:
+                    self.assertEqual(raw["children"][0]["number"], number)
                 self.assertEqual(raw["children"][0]["amount"], "1958")
                 self.assertEqual(raw["products"][0]["order"], "3390000000000000001")
 

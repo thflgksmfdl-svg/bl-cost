@@ -108,6 +108,18 @@ class BulkLookupsTests(TestCase):
         self.assertEqual(combined["batches"][0]["id"], regular.json()["id"])
         self.assertEqual(Audit.objects.count(), 1)
 
+    def test_random_1688_bls_are_accepted_and_reused_in_single_and_bulk_routes(self):
+        first, second = "168830704295", "168812219101"
+        regular = self.client.post("/bl-cost/api/batches/", {"bl": first}, content_type="application/json")
+        self.assertEqual(regular.status_code, 201)
+        combined = self.post([second, FIRST, first, second])
+        self.assertEqual(combined.status_code, 200)
+        result = combined.json()
+        self.assertEqual([batch["bl"] for batch in result["batches"]], [second, FIRST, first])
+        self.assertEqual(result["batches"][2]["id"], regular.json()["id"])
+        self.assertEqual(result["duplicate_count"], 1)
+        self.assertEqual(self.get([first, second]).json()["missing"], [])
+
     def test_three_plus_and_duplicate_submissions_create_only_one_batch_per_bl(self):
         with patch("ledger.views.Sheets") as sheets:
             values = [FIRST, SECOND, FIRST, THIRD, "202612030051", f" {SECOND} "]
@@ -124,7 +136,8 @@ class BulkLookupsTests(TestCase):
         self.assertEqual(Audit.objects.count(), 4)
 
     def test_invalid_input_does_not_partially_queue_any_bl(self):
-        for invalid in ([FIRST, "202602300001"], [FIRST, int(SECOND)], [FIRST, ""], [FIRST]*31, [], FIRST):
+        for invalid in ([FIRST, "202602300001"], [FIRST, "168912219101"], [FIRST, "88-168812219101"],
+                        [FIRST, int(SECOND)], [FIRST, ""], [FIRST]*31, [], FIRST):
             with self.subTest(value=invalid):
                 self.assertEqual(self.post(invalid).status_code, 400)
         self.assertFalse(Batch.objects.exists())

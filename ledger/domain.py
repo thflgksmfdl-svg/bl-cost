@@ -6,6 +6,9 @@ from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
 WORK_TYPES = ("바코드", "스티커", "재봉", "벌크작업", "인쇄스티커", "도장", "작업시간", "작업필요없음")
 BOX_DIMENSIONS = {1: (30, 20, 20), 2: (37, 14, 26), 3: (43, 21, 27), 4: (40, 30, 30),
                   5: (53, 29, 37), 6: (50, 40, 40), 7: (60, 40, 50), 8: (68, 40, 17)}
+RANDOM_BL_PREFIX = "1688"
+JUNGPAN_NUMBER = rf"(?:20[0-9]{{10}}|{RANDOM_BL_PREFIX}[0-9]{{8}})"
+MONTH_FORMAT = r"20[0-9]{2}-(?:0[1-9]|1[0-2])"
 
 
 class DataError(ValueError):
@@ -19,6 +22,12 @@ class ReviewRequired(DataError):
 class MissingExchangeRate(DataError):
     def __init__(self, month):
         super().__init__(f"{month}의 적용 환율이 없습니다. 월별 환율 탭에 등록해 주세요.")
+
+
+def settlement_month(bl, source=None):
+    if bl.startswith(RANDOM_BL_PREFIX):
+        return (source or {}).get("registered_date", "")[:7] or None
+    return f"{bl[:4]}-{bl[4:6]}"
 
 
 def decimal(value, *, minimum=Decimal("0"), maximum=Decimal("1000000000")):

@@ -5,7 +5,7 @@ from django.db import connection, transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from ledger.domain import DataError, ReviewRequired, assemble, hold_duplicate, source_fingerprint, summarize
+from ledger.domain import DataError, ReviewRequired, assemble, hold_duplicate, settlement_month, source_fingerprint, summarize
 from ledger.jungpan import Jungpan
 from ledger.models import Audit, Batch, ReportSnapshot
 from ledger.reports import queue_reports, sync_reports
@@ -60,7 +60,10 @@ def process(batch):
             source = merge_source(source, addition)
             orders.extend(candidates)
         try:
-            rules = Sheets().rules(f"{batch.bl[:4]}-{batch.bl[4:6]}")
+            month = settlement_month(batch.bl, source)
+            if not month:
+                raise DataError("중판 묶음 BL의 등록일을 확인해 주세요.")
+            rules = Sheets().rules(month)
             error = ""
         except DataError as e:
             rules, error = {}, str(e)

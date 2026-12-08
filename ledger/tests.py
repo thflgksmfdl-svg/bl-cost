@@ -204,6 +204,28 @@ class DomainTests(SimpleTestCase):
 
 
 class ParserTests(SimpleTestCase):
+    def test_new_bl_uses_the_parent_registration_date(self):
+        number = "168812219101"
+        specs = [{"seq": "19001", "number": "168830704290"}]
+        cells = ['<input name="chkORD_SEQ" value="123">', number, '', '', '',
+                 '<a onclick="fncOrderView(\'19001\')">168830704290</a>', '', '', '', '', '', '', '']
+
+        def parent_html(dates):
+            cells[11] = dates
+            return '<table id="orderTable"><tr>' + ''.join(f'<td>{v}</td>' for v in cells) + '</tr></table>'
+
+        html = parent_html("I : 2026-12-08 13:01<br>U : 2027-01-01 13:02<br>P :")
+        self.assertEqual(parse_parent(html, number), ("123", specs, "2026-12-08"))
+        with (Jungpan() as jp, patch.object(jp, "login"), patch.object(jp, "search", return_value=html),
+              patch.object(jp, "request"), patch("ledger.jungpan.parse_products", return_value=source()["products"])):
+            checkpoint = MagicMock()
+            collected = jp.collect(number, checkpoint, cached={"children": specs})
+        self.assertEqual(collected["registered_date"], "2026-12-08")
+        checkpoint.assert_called_once_with(collected, 1, 1)
+        for dates in ("I : <br>U : 2026-12-08 13:02", "I : 2026-02-30 13:02"):
+            with self.subTest(dates=dates), self.assertRaisesRegex(DataError, "등록일"):
+                parse_parent(parent_html(dates), number)
+
     def test_retry_checkpoints_only_new_children_or_one_completed_cache_snapshot(self):
         raw = source()
         specs = [{"seq": str(i), "number": f"20261124000{i}"} for i in (1, 2, 3)]
@@ -217,7 +239,7 @@ class ParserTests(SimpleTestCase):
                 patch.object(jp, "login") as login,
                 patch.object(jp, "search") as search,
                 patch.object(jp, "request"),
-                patch("ledger.jungpan.parse_parent", return_value=(raw["parent_seq"], specs)),
+                patch("ledger.jungpan.parse_parent", return_value=(raw["parent_seq"], specs, None)),
                 patch("ledger.jungpan.parse_products", return_value=raw["products"]),
                 patch("ledger.jungpan.parse_child", side_effect=pending),
                 patch("ledger.jungpan.time.sleep") as sleep,

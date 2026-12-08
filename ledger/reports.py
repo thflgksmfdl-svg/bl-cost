@@ -5,18 +5,19 @@ import re
 from django.db import transaction
 from django.utils import timezone
 
-from .domain import DataError, assemble, calculate, decimal, summarize
+from .domain import DataError, JUNGPAN_NUMBER, MONTH_FORMAT, assemble, calculate, decimal, settlement_month, summarize
 from .models import Batch, ReportSnapshot
 
 WORK = ("작업시간", "인쇄스티커", "스티커", "바코드", "벌크작업", "재봉", "도장")
 WORK_LABELS = {"작업시간": "작업시간", "인쇄스티커": "인쇄스티커", "스티커": "스티커", "바코드": "바코드", "벌크작업": "벌크", "재봉": "재봉", "도장": "도장"}
 SUMMARY_SHEET = "시스템 집계"
+UNKNOWN_MONTH = "월 미확인"
 SUMMARY_HEADERS = ["BL", "작업월", "자료 출처", "하위 주문 수", "상품 행 수", "실제 작업시간", "인쇄스티커", "스티커", "바코드", "벌크작업", "4종 합계", "재봉", "도장", "재봉·도장 합계", "검산 상태", "확인사항", "확정 청구 건수", "확정 청구액", "추가 비용 결정 대기", "입금 기록액", "미결제 기록액", "결제상태 미입력액", "결제 보류액", "참고 원가", "원가 기준", "원본 조회 시각", "청구 시트 대조", "청구액 차이"]
 
 
 def valid_bl(value):
     value = str(value).strip()
-    if not re.fullmatch(r"20\d{10}", value):
+    if not re.fullmatch(JUNGPAN_NUMBER, value):
         raise DataError("보고서 원본의 BL 번호 형식을 확인해 주세요.")
     return value
 
@@ -29,7 +30,7 @@ def work_values(values):
     return {k: str(decimal(v or 0)) for k, v in zip(WORK, values)}
 
 
-def legacy_source(raw, costs, cost_bls, cost_amounts, bill_bls, bills):
+def legacy_source(raw, costs, cost_bls, cost_amounts, bill_keys, bills):
     """기존 검산의 원본/원가 QUERY는 보존하고 그 집계만 읽습니다."""
     result = {"legacy": {}, "billing": {}}
     for row in raw:
@@ -58,15 +59,18 @@ def legacy_source(raw, costs, cost_bls, cost_amounts, bill_bls, bills):
         old = result["legacy"][bl]
         amount = at(cost_amounts[i], 0, 0) if i < len(cost_amounts) else 0
         old["cost"] = str(decimal(old["cost"] or 0) + decimal(amount))
-    for i, row in enumerate(bill_bls):
-        if not at(row, 0):
+    for i, row in enumerate(bill_keys):
+        if not at(row, 1):
             continue
-        bl = valid_bl(row[0])
+        bl = valid_bl(row[1])
         values = bills[i] if i < len(bills) else []
         amount = decimal(at(values, 0, 0))
         if not amount:
             continue
         bill = result["billing"].setdefault(bl, {"count": 0, "total": "0", "paid": "0", "unpaid": "0", "unknown": "0", "held": "0"})
+        month = str(at(row, 0)).strip()
+        if re.fullmatch(MONTH_FORMAT, month) and bill.setdefault("month", month) != month:
+            bill["month"] = UNKNOWN_MONTH
         bill["count"] += 1
         bill["total"] = str(decimal(bill["total"]) + amount)
         status = str(at(values, 1)).strip()
@@ -102,7 +106,7 @@ def build_report(source, batches, previous=None):
     # 재조회 중에는 이전에 완성된 집계를 유지하고, 그 시각과 진행 상태를 표시합니다.
     for row in (previous or {}).get("rows", []):
         if row["source"] == "중판 조회":
-            rows[row["bl"]] = {**row, "differences": [d for d in row["differences"] if not d.startswith(("확정 청구와", "최신 중판 조회"))]}
+            rows[row["bl"]] = {**row, "differences": [d for d in row["differences"] if not d.startswith(("확정 청구와", "최신 중판 조회", "작업월 확인"))]}
     for batch in batches:
         if not batch.orders or not batch.collected_at:
             if batch.bl in rows and batch.state in ("queued", "fetching", "error"):
@@ -132,6 +136,7 @@ def build_report(source, batches, previous=None):
         calcs = [calculate(o, batch.rules) for o in batch.orders]
         cost = str(sum((decimal(c["cost"]) for c in calcs), Decimal(0))) if all(c["ready"] for c in calcs) else None
         rows[batch.bl] = {"bl": batch.bl, "batch_id": str(batch.id), "source": "중판 조회", "source_at": batch.collected_at.isoformat(),
+            "month": settlement_month(batch.bl, batch.source),
             "orders": len({o["jungpan_order"] for o in batch.orders}), "products": summary["products"], "work": {k: summary["work"].get(k, "0") for k in WORK},
             "pending": summary["pending"], "invoice_count": summary["invoice_count"], "invoice_total": summary["invoice_total"],
             "cost": cost, "cost_basis": "조회 당시 단가 기준 추정 · CBM·포장 규격 미확정",
@@ -153,11 +158,13 @@ def build_report(source, batches, previous=None):
         row["sheet_check"] = "일치" if not decimal(row["sheet_difference"]) and row["invoice_count"] == bill["count"] else "확인 필요"
         if row["sheet_check"] != "일치":
             row["differences"].append("확정 청구와 시트 청구 건수·금액 차이")
-        row["month"] = f"{bl[:4]}-{bl[4:6]}"
+        row["month"] = row.get("month") or settlement_month(bl) or bill.get("month") or UNKNOWN_MONTH
+        if row["month"] == UNKNOWN_MONTH:
+            row["differences"].append("작업월 확인 필요")
         row["four_total"] = str(sum((decimal(row["work"][k]) for k in WORK[1:5]), Decimal(0)))
         row["two_total"] = str(sum((decimal(row["work"][k]) for k in WORK[5:]), Decimal(0)))
-    ordered = sorted(rows.values(), key=lambda r: r["bl"], reverse=True)
-    months = [{"month": month, **totals([r for r in ordered if r["month"] == month])} for month in sorted({r["month"] for r in ordered}, reverse=True)]
+    ordered = sorted(rows.values(), key=lambda r: (r["month"] if r["month"] != UNKNOWN_MONTH else "", r["bl"]), reverse=True)
+    months = [{"month": month, **totals([r for r in ordered if r["month"] == month])} for month in dict.fromkeys(r["month"] for r in ordered)]
     return {"rows": ordered, "months": months, "totals": totals(ordered)}
 
 

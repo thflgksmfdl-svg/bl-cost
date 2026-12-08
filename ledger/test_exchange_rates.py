@@ -54,6 +54,31 @@ class ExchangeRateTests(TestCase):
         self.assertEqual(detail["exchange_month"], MONTH)
         self.assertEqual([item["exchange_month"] for item in group["batches"]], [MONTH, None])
 
+    def test_new_bl_uses_registered_month_for_exchange_and_billing_rows(self):
+        bl = "168812219101"
+        batch = Batch.objects.create(bl=bl, state="fetching")
+        original = dict(source(), bl=bl, registered_date="2026-12-08")
+        original["children"][0].update(ware_err="", box_field="12")
+        client = sheets_with_rates()
+        with (patch("ledger.management.commands.runworker.Jungpan") as jp,
+              patch("ledger.management.commands.runworker.Sheets", return_value=client)):
+            jp.return_value.__enter__.return_value.collect.return_value = original
+            process(batch)
+        batch.refresh_from_db()
+        self.assertEqual(batch.error, str(MissingExchangeRate(MONTH)))
+        detail = self.client.get(f"/bl-cost/api/batches/{batch.id}/").json()
+        self.assertEqual(detail["exchange_month"], MONTH)
+        with patch("ledger.views.Sheets") as sheets:
+            for wrong_month in ("2026-11", "1688-12"):
+                self.assertEqual(self.post([bl], month=wrong_month).status_code, 400)
+            sheets.assert_not_called()
+        with patch("ledger.views.Sheets", return_value=client):
+            response = self.post([bl])
+        self.assertEqual(response.status_code, 200, response.content)
+        batch.refresh_from_db()
+        self.assertEqual((batch.state, batch.rules["month"]), ("approved", MONTH))
+        self.assertEqual(build_rows(batch)[BILL][0][:2], [MONTH, bl])
+
     def test_one_rate_resumes_selected_originals_and_leaves_failed_and_settled_bls_alone(self):
         waiting = [self.awaiting(), self.awaiting("202612040001")]
         not_selected = self.awaiting("202612040002")

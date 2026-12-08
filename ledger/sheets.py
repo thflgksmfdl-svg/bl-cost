@@ -11,7 +11,8 @@ from google.oauth2.service_account import Credentials
 from google.auth.exceptions import GoogleAuthError
 from requests.exceptions import RequestException
 
-from .domain import DataError, MissingExchangeRate, ReviewRequired, calculate, decimal, fingerprint, hold_duplicate, invoice_message, review_issues
+from .domain import (DataError, MissingExchangeRate, ReviewRequired, calculate, decimal, fingerprint,
+                     hold_duplicate, invoice_message, review_issues, settlement_month)
 from .models import MonthlyExchangeRate
 
 BILL = "청구 입력(내가 입력)"
@@ -45,6 +46,7 @@ def cell(value):
 def build_rows(batch, include_zero=()):
     bills, approvals = [], []
     rules = batch.rules
+    month = settlement_month(batch.bl, getattr(batch, "source", None))
     for o in batch.orders:
         if o.get("billing_hold") or (review_issues(o, rules) and not o["reviewed"]):
             continue
@@ -53,6 +55,8 @@ def build_rows(batch, include_zero=()):
             raise DataError("확정할 수 없는 계산이 남아 있습니다.")
         if not decimal(c["total"]) and o["id"] not in include_zero:
             continue
+        if not month:
+            raise DataError("중판 묶음 BL의 등록일을 확인해 주세요.")
         fx, vat = decimal(rules["exchange"]), decimal(rules["vat"])
         hours = decimal(c["actual_hours"])
         charged = (Decimal(0) if o["waive_work"] else decimal(c["charge_hours"])) + decimal(o["extra_hours"])
@@ -63,7 +67,7 @@ def build_rows(batch, include_zero=()):
         note = f"중판 주문 {o['jungpan_order']} / 시스템 승인 {batch.id}\n사유: {o['reason']}\n입고오류메시지: {o['memo']}"
         if o.get("manual_added"):
             note = "수동 추가건 · 이 BL의 정산에 추가한 주문\n" + note
-        bills.append([f"{batch.bl[:4]}-{batch.bl[4:6]}", batch.bl, o["customer"], ", ".join(o["shop_orders"]), ", ".join(o["trackings"]),
+        bills.append([month, batch.bl, o["customer"], ", ".join(o["shop_orders"]), ", ".join(o["trackings"]),
             o["mode"], decimal(o["amount"]), hours, decimal(c["free_hours"]), charged, supply, gross-supply, gross,
             boxes, decimal(rules["free_boxes"]), decimal(c["box_excess"]), decimal(c["box_excess"])*decimal(rules["box_cny"]),
             fx, decimal(c["box_charge"]), cbm, max(Decimal(0), cbm-3), decimal(c["cbm_charge"]), decimal(c["base"]),
@@ -177,7 +181,7 @@ class Sheets:
             raise DataError("기존 보고서의 집계 범위가 바뀌었습니다. 범위를 확인해 주세요.")
         values = self.values(["'BL별 작업 검산'!P8:X500", "'BL별 작업 검산'!Y8:AF507",
             f"'원가 정산'!B4:B{cost_end}", f"'원가 정산'!AD4:AD{cost_end}",
-            f"'{BILL}'!B4:B{bill_end}", f"'{BILL}'!Z4:AB{bill_end}"])
+            f"'{BILL}'!A4:B{bill_end}", f"'{BILL}'!Z4:AB{bill_end}"])
         if len(values[0]) == 493 or len(values[1]) == 500:
             raise DataError("과거 BL 집계 범위가 가득 찼습니다. 원본 집계 범위를 확장해 주세요.")
         return legacy_source(*values)

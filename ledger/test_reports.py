@@ -59,7 +59,7 @@ class ReportCalculationTests(SimpleTestCase):
         self.assertEqual(confirmed["rows"][0]["sheet_check"], "확인 필요")
 
     def test_payment_blank_is_unknown_not_unpaid_or_paid(self):
-        s = legacy_source([], [], [], [], [[BL]]*5,
+        s = legacy_source([], [], [], [], [["2026-11", BL]]*5,
                           [[100, "결제완료"], [200, "미결제"], [300, ""], [400, "보류"], [50, "알수없음"]])
         r = build_report(s, [])
         self.assertEqual(r["totals"]["paid"], "100")
@@ -68,6 +68,20 @@ class ReportCalculationTests(SimpleTestCase):
         self.assertEqual(r["totals"]["held"], "400")
         self.assertEqual(r["totals"]["cost_missing"], 1)
         self.assertTrue(r["rows"][0]["differences"])
+
+    def test_random_bl_report_uses_source_or_sheet_month_instead_of_its_digits(self):
+        b = batch()
+        b.bl = b.source["bl"] = "168812219101"
+        b.source["registered_date"] = "2026-12-08"
+        sheet_only = "168830704295"
+        missing_month = "168800000000"
+        s = legacy_source([], [], [], [], [["2026-12", sheet_only], ["", missing_month]], [[100], [200]])
+        result = build_report(s, [b, batch()])
+        self.assertEqual({row["bl"]: row["month"] for row in result["rows"]}, {
+            b.bl: "2026-12", sheet_only: "2026-12", BL: "2026-11", missing_month: "월 미확인",
+        })
+        self.assertEqual([(row["month"], row["bl_count"]) for row in result["months"]],
+                         [("2026-12", 2), ("2026-11", 1), ("월 미확인", 1)])
 
     def test_incomplete_recollection_keeps_previous_complete_snapshot(self):
         b = batch()
