@@ -13,6 +13,7 @@ from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_POST, require_http_methods
 from django.views.csrf import csrf_failure as csrf_failure_page
 
+from . import sourcinglife
 from .domain import (DataError, JUNGPAN_NUMBER, MONTH_FORMAT, RANDOM_BL_PREFIX, MissingExchangeRate,
                      calculate, decimal, fingerprint, summarize, review_issues, invoice_message, settlement_month, volume_issue)
 from .models import Audit, Batch, MonthlyExchangeRate, ReportSnapshot
@@ -81,6 +82,10 @@ def hold_reviews(batch):
     return reviews
 
 
+def has_invoice(order, issues, calculation):
+    return (not issues or order["reviewed"]) and calculation["ready"] and decimal(calculation["total"]) > 0
+
+
 def serialized(batch, detail=False):
     receipt = batch.sheet_result
     settled = batch.state == "saved" and receipt.get("verified") and receipt.get("synced_revision", batch.revision) == batch.revision
@@ -122,10 +127,11 @@ def serialized(batch, detail=False):
                 decisions.append(o)
             if order["reviewed"]:
                 completed.append(o)
-            if (not issues or order["reviewed"]) and c["ready"] and decimal(c["total"]) > 0:
-                o["message"]=invoice_message(order,batch.rules,order_label="1688 오더넘버")
+            if has_invoice(order, issues, c):
+                o["message"] = invoice_message(order, batch.rules, order_reference=f"1688 오더넘버 {', '.join(order['shop_orders'])}")
                 invoices.append(o)
         data.update(decisions=decisions,completed_decisions=completed,invoices=invoices,manual_orders=manual_orders,held_orders=held_orders,sheet_result=batch.sheet_result,
+                    sourcinglife_configured=sourcinglife.configured(),
                     rules={k:v for k,v in batch.rules.items() if k in ("month","version","free_boxes","exchange","exchange_source")},
                     audit=list(batch.audit_set.order_by("-created_at").values("action", "created_at", "actor__username")[:25]))
     return data
@@ -345,6 +351,35 @@ def batch_detail(request, pk):
         return JsonResponse(serialized(Batch.objects.get(pk=pk), True))
     except Batch.DoesNotExist:
         return JsonResponse({"error": "조회 이력이 없습니다."}, status=404)
+
+
+@never_cache
+@require_GET
+def batch_invoice_references(request, pk):
+    batch = Batch.objects.filter(pk=pk).only("orders", "rules", "revision").first()
+    if not batch:
+        return JsonResponse({"error": "조회 이력이 없습니다."}, status=404)
+    invoices = {}
+    if sourcinglife.configured():
+        orders = [order for order in batch.orders if not order.get("billing_hold")
+                  and has_invoice(order, review_issues(order, batch.rules), calculate(order, batch.rules))]
+        shop_orders = list(dict.fromkeys(number for order in orders for number in order["shop_orders"]))
+        try:
+            matches = sourcinglife.lookup(shop_orders)
+        except DataError as exc:
+            return JsonResponse({"error": str(exc)}, status=503)
+        for order in orders:
+            ids = order["shop_orders"]
+            confirmed = list(dict.fromkeys(matches[number] for number in ids if matches.get(number)))
+            if not confirmed:
+                continue
+            groups = [{"label": "소싱라이프 주문번호", "numbers": confirmed}]
+            unmatched = [number for number in ids if not matches.get(number)]
+            if unmatched:
+                groups.append({"label": "1688 오더넘버", "numbers": unmatched})
+            reference = " / ".join(f"{group['label']} {', '.join(group['numbers'])}" for group in groups)
+            invoices[order["id"]] = {"order_numbers": groups, "message": invoice_message(order, batch.rules, order_reference=reference)}
+    return JsonResponse({"revision": batch.revision, "invoices": invoices})
 
 
 @never_cache

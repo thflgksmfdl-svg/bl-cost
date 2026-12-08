@@ -306,6 +306,30 @@ class ParserTests(SimpleTestCase):
 
 
 class WorkflowTests(TestCase):
+    def test_invoice_references_only_enrich_payable_orders_and_preserve_sheet_message(self):
+        order = self.batch.orders[0]
+        first, second, held_number = ["330000000000000000" + n for n in "123"]
+        order.update(reviewed=True, extra_hours="1", shop_orders=[first, second])
+        held = dict(order, id="held", shop_orders=[held_number], billing_hold={"duplicate": True})
+        self.batch.orders.append(held)
+        self.batch.save(update_fields=["orders"])
+        endpoint = f"/bl-cost/api/batches/{self.batch.pk}/invoice-references/"
+        with patch("ledger.views.sourcinglife.configured", return_value=True), \
+             patch("ledger.views.sourcinglife.lookup", return_value={first: "20261119000000001", second: ""}) as lookup:
+            response = self.client.get(endpoint + f"?search_keyword={held_number}")
+        self.assertEqual(response.status_code, 200)
+        lookup.assert_called_once_with([first, second])
+        result = response.json()
+        invoice = result["invoices"][order["id"]]
+        self.assertEqual(result["revision"], self.batch.revision)
+        self.assertEqual(invoice["order_numbers"], [
+            {"label": "소싱라이프 주문번호", "numbers": ["20261119000000001"]},
+            {"label": "1688 오더넘버", "numbers": [second]},
+        ])
+        self.assertIn(f"소싱라이프 주문번호 20261119000000001 / 1688 오더넘버 {second}", invoice["message"])
+        self.assertIn("최종 청구금액(VAT 포함): 16,500원", invoice["message"])
+        self.assertTrue(build_rows(self.batch)[BILL][0][28].startswith(f"안녕하세요.\n\n주문번호 {first}, {second}"))
+
     def test_review_thumbnail_reads_only_the_matching_order_product(self):
         batch = self.batch
         original = batch.source

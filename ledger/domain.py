@@ -411,7 +411,7 @@ def summarize(orders, rules):
             "calculation_ready": all(c["ready"] for c in calcs)}
 
 
-def invoice_message(order, rules, *, order_label="주문번호"):
+def invoice_message(order, rules, *, order_reference=None):
     if order.get("billing_hold"):
         return ""
     c = calculate(order,rules)
@@ -419,7 +419,9 @@ def invoice_message(order, rules, *, order_label="주문번호"):
         return ""
     q = lambda v: format(decimal(v).normalize(),"f")
     charge_hours=decimal(c["total_charge_hours"])
-    lines = ["안녕하세요.", "", f"{order_label} {', '.join(order['shop_orders'])} 추가 비용 안내드립니다.",
+    if order_reference is None:
+        order_reference = f"주문번호 {', '.join(order['shop_orders'])}"
+    lines = ["안녕하세요.", "", f"{order_reference} 추가 비용 안내드립니다.",
         f"- {order['mode']} / 총 작업시간 {q(c['actual_hours'])}시간 / 무료시간 {q(c['free_hours'])}시간 / 청구시간 {q(charge_hours)}시간"]
     if decimal(c["box_charge"]):
         lines.append(f"- 박스 초과 사용 청구: {decimal(c['box_charge']):,.0f}원")

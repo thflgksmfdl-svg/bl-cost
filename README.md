@@ -69,6 +69,7 @@ Render Docker Web Service에서 이 저장소 `main`을 연결합니다. Dockerf
 | `JUNGPAN_ADMIN_ID` | 중판 로그인 아이디 |
 | `JUNGPAN_ADMIN_PW` | 중판 로그인 비밀번호 |
 | `JUNGPAN_ADMIN_PWD2` | 중판 추가 로그인 값 |
+| `SOURCINGLIFE_ADMIN_ID`, `SOURCINGLIFE_ADMIN_PASSWORD` | 고객 청구 화면에 소싱라이프 주문번호를 표시할 때 사용하는 관리자 로그인 |
 | `GOOGLE_SERVICE_ACCOUNT_JSON` | 지정 시트 편집 권한만 부여한 서비스 계정 JSON |
 | `GOOGLE_SPREADSHEET_ID` | 대상 시트 ID. 생략 시 기존 작업비 시트 |
 | `RECEIVING_ALLOWED_NETWORKS` | 직접수령 검수에 접속할 사무실 공인 IP 또는 CIDR. 여러 개는 쉼표로 구분 |
@@ -76,6 +77,8 @@ Render Docker Web Service에서 이 저장소 `main`을 연결합니다. Dockerf
 | `OPENAI_API_KEY` | 선택한 주문의 입고 실사 분석 |
 
 JSON 키는 저장소에 올리지 않습니다. 파일 방식은 `GOOGLE_APPLICATION_CREDENTIALS`도 지원합니다. 비밀번호·키·메모는 로그에 출력하지 않습니다.
+
+고객 청구 화면은 1688 오더넘버와 일치하는 소싱라이프 주문번호를 표시합니다. 일치하는 번호를 확인할 수 없는 오더는 1688 오더넘버를 표시합니다.
 
 Render Free는 유휴 시 중지될 수 있습니다. 진행 내용은 PostgreSQL에 보관하고 재시작 후 이어서 수집합니다. DB는 기존 HS 서비스와 자원을 공유합니다. 스키마 분리로 데이터는 구분하지만 부하와 장애는 공유합니다.
 

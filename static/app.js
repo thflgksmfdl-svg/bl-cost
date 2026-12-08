@@ -10,6 +10,7 @@ const promptedExchangeMonths=new Set();
 let activeExchangeMonth=null;
 let lookupToastTimer;
 let copyToastTimer;
+let invoiceReferenceLookup;
 let progressToast=null;
 function showCopyToast(message=""){
   clearTimeout(copyToastTimer);
@@ -414,32 +415,51 @@ function renderDecisions(){const list=$("#decisions");list.replaceChildren();for
   const edit=node("button",canDecline(o)?"시간·금액 입력":"필요한 정보 입력","quiet");edit.type="button";edit.disabled=!canEdit();edit.onclick=()=>openOrder(o);actions.append(edit,sourceLinks(o));article.append(actions);list.append(article);
 }}
 function renderCompleted(){const orders=state.batch.completed_decisions||[];$("#completed-section").hidden=!orders.length;$("#completed-heading").textContent=`결정 완료 ${orders.length}건 · 다시 수정 가능`;const list=$("#completed-decisions");list.replaceChildren();for(const o of orders){const article=node("article",undefined,"completed-row"),content=node("div");content.append(identity(o));const parts=[];if(Number(o.extra_hours))parts.push(`추가 ${qty(o.extra_hours)}시간`);if(Number(o.extra_amount))parts.push(`별도 ${money(o.extra_amount)}`);content.append(node("p",parts.join(" · ")||"추가 청구 없음","decision-result"));const edit=node("button","결정 수정","quiet");edit.type="button";edit.disabled=!canEdit();edit.onclick=()=>openOrder(o);article.append(content,edit);list.append(article);}}
-function invoiceOrderNumbers(order){
-  const info=node("div",undefined,"invoice-order-id identifier");
-  info.append(node("span","1688 오더넘버"));
-  for(const number of order.shop_orders){
-    const field=node("span",undefined,"invoice-number");
-    const button=node("button",number,"text-button"),toast=node("span",undefined,"copy-toast");
-    button.type="button";button.setAttribute("aria-label",`1688 오더넘버 ${number} 복사`);
-    toast.setAttribute("role","status");
-    let timer;
-    button.onclick=async()=>{
-      try{await navigator.clipboard.writeText(number);toast.textContent="오더넘버를 복사했어요";}
-      catch{toast.textContent="복사하지 못했어요. 번호를 직접 선택해 주세요.";}
-      clearTimeout(timer);timer=setTimeout(()=>{toast.textContent="";},2400);
-    };
-    field.append(button,toast);info.append(field);
+function invoiceReferences(batch){
+  if(!batch.sourcinglife_configured||!batch.invoices?.length)return null;
+  const key=`${batch.id}:${batch.revision}`;
+  if(invoiceReferenceLookup?.key!==key){
+    const result=api(`/api/batches/${batch.id}/invoice-references/`)
+      .then(({revision,invoices})=>revision===batch.revision?invoices:null).catch(()=>null);
+    invoiceReferenceLookup={key,result};
   }
-  return info;
+  return invoiceReferenceLookup.result;
 }
-function renderInvoices(){const list=$("#invoices");list.replaceChildren();for(const o of state.batch.invoices||[]){
-  const article=node("article",undefined,"invoice-row"),header=node("div",undefined,"invoice-heading"),total=node("div",undefined,"invoice-total");total.append(node("span","최종 청구액 (VAT 포함)"),node("strong",money(o.calculation.total),"invoice-amount"));header.append(identity(o,invoiceOrderNumbers(o)),total);article.append(header);
+function renderInvoiceNumbers(info,groups){
+  info.replaceChildren();
+  for(const {label,numbers} of groups){
+    info.append(node("span",label));
+    for(const number of numbers){
+      const field=node("span",undefined,"invoice-number");
+      const button=node("button",number,"text-button"),toast=node("span",undefined,"copy-toast");
+      button.type="button";button.setAttribute("aria-label",`${label} ${number} 복사`);
+      toast.setAttribute("role","status");
+      let timer;
+      button.onclick=async()=>{
+        try{await navigator.clipboard.writeText(number);toast.textContent=label==="1688 오더넘버"?"오더넘버를 복사했어요":"주문번호를 복사했어요";}
+        catch{toast.textContent="복사하지 못했어요. 번호를 직접 선택해 주세요.";}
+        clearTimeout(timer);timer=setTimeout(()=>{toast.textContent="";},2400);
+      };
+      field.append(button,toast);info.append(field);
+    }
+  }
+}
+function renderInvoices(){const list=$("#invoices"),batch=state.batch,references=invoiceReferences(batch);list.replaceChildren();for(const o of batch.invoices||[]){
+  const orderInfo=node("div",references?"소싱라이프 주문번호 확인 중…":undefined,"invoice-order-id identifier");
+  const article=node("article",undefined,"invoice-row"),header=node("div",undefined,"invoice-heading"),total=node("div",undefined,"invoice-total");total.append(node("span","최종 청구액 (VAT 포함)"),node("strong",money(o.calculation.total),"invoice-amount"));header.append(identity(o,orderInfo),total);article.append(header);
   const c=o.calculation,breakdown=node("dl",undefined,"invoice-breakdown");for(const [label,value] of [["작업비",c.work_charge],["박스비",c.box_charge],["부피 추가비 (VAT 포함)",c.cbm_charge],["추가시간",c.extra_time_charge],["별도 추가금",c.extra_amount]])if(Number(value)){const part=node("div");part.append(node("dt",label),node("dd",money(value)));breakdown.append(part);}article.append(breakdown);
   const adjustment=Number(c.total)-Number(c.automatic_total);
   if(o.manual_total!=null&&adjustment){const part=node("div");part.append(node("dt",adjustment<0?"할인":"청구액 조정"),node("dd",money(adjustment)));breakdown.append(part);}
   const volume=volumeDetails(o);if(volume)article.append(volume);
-  const tools=node("div",undefined,"invoice-tools"),details=node("details",undefined,"message-preview"),summary=node("summary","청구 문구 보기"),text=node("textarea");details.hidden=!canCopyInvoice();text.value=o.message;text.readOnly=true;text.rows=7;text.setAttribute("aria-label",`${o.customer} 고객 청구 문구`);details.append(summary,text);
-  const actions=node("div",undefined,"invoice-actions"),copy=node("button","청구 문구 복사","primary");copy.type="button";copy.disabled=!canCopyInvoice();copy.onclick=async()=>{if(!canCopyInvoice())return;try{await navigator.clipboard.writeText(o.message);copy.textContent="복사됨";}catch{details.open=true;text.focus();text.select();copy.textContent="선택된 문구를 복사하세요";}};actions.append(copy);
+  const tools=node("div",undefined,"invoice-tools"),details=node("details",undefined,"message-preview"),summary=node("summary","청구 문구 보기"),text=node("textarea");details.hidden=true;text.readOnly=true;text.rows=7;text.setAttribute("aria-label",`${o.customer} 고객 청구 문구`);details.append(summary,text);
+  const actions=node("div",undefined,"invoice-actions"),copy=node("button","청구 문구 복사","primary");copy.type="button";copy.disabled=true;copy.onclick=async()=>{if(copy.disabled||!canCopyInvoice())return;try{await navigator.clipboard.writeText(text.value);copy.textContent="복사됨";}catch{details.open=true;text.focus();text.select();copy.textContent="선택된 문구를 복사하세요";}};actions.append(copy);
+  const showReference=reference=>{
+    if(state.batch!==batch)return;
+    renderInvoiceNumbers(orderInfo,reference?.order_numbers||[{label:"1688 오더넘버",numbers:o.shop_orders}]);
+    text.value=reference?.message??o.message;
+    details.hidden=copy.disabled=!canCopyInvoice();
+  };
+  if(references)references.then(result=>showReference(result?.[o.id]));else showReference(null);
   if(canEdit()){const edit=node("button","비용 수정","quiet");edit.type="button";edit.onclick=()=>openOrder(o);actions.append(edit);}tools.append(details,actions);article.append(tools);list.append(article);
 }}
 function renderReviewOrder(o){

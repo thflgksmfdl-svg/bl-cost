@@ -43,15 +43,16 @@ test('review order number opens Jungpan and the 1688 button copies the raw ident
   assert.equal(r.element('#review-copy-status').textContent,'');
 });
 
-test('customer invoice displays and copies the 1688 order number',async()=>{
-  const order={shop_orders:['3300000000000000001'],
+test('customer invoice prefers confirmed SourcingLife numbers and keeps the 1688 fallback',async()=>{
+  const order={id:'order',shop_orders:['3300000000000000001'],
     customer:'예시 고객',calculation:{total:'41250'},
     message:'안녕하세요.\n\n1688 오더넘버 3300000000000000001 추가 비용 안내드립니다.\n- 최종 청구금액 41,250원'};
   const r=setup({...saved(),id:'batch',invoices:[order]});
   const clipboard=[],list=r.element('#invoices');
   list.replaceChildren=function(){this.children=[];};
   list.append=function(child){this.children.push(child);};
-  r.run(`document.createElement=()=>({children:[],append(...items){this.children.push(...items)},setAttribute(){}})`);
+  r.run(`document.createElement=()=>({children:[],append(...items){this.children.push(...items)},
+    replaceChildren(...items){this.children=items},setAttribute(){}})`);
   r.run('globalThis.navigator={clipboard:{}}').clipboard.writeText=async value=>clipboard.push(value);
   r.run('renderInvoices()');
   const [header,,tools]=list.children[0].children;
@@ -69,6 +70,20 @@ test('customer invoice displays and copies the 1688 order number',async()=>{
   assert.equal(message.value,order.message);
   await copy.onclick();
   assert.equal(clipboard.at(-1),message.value);
+  const sourcingNumber='20261119000000001';
+  const updatedMessage=order.message.replace('1688 오더넘버 '+order.shop_orders[0],'소싱라이프 주문번호 '+sourcingNumber);
+  const response={revision:5,invoices:{order:{order_numbers:[{label:'소싱라이프 주문번호',numbers:[sourcingNumber]}],message:updatedMessage}}};
+  r.run(`state.batch.sourcinglife_configured=true;
+    fetch=async()=>({ok:true,json:async()=>(${JSON.stringify(response)})}); renderInvoices();`);
+  const [pendingHeader,,pendingTools]=list.children[0].children;
+  const updatedInfo=pendingHeader.children[0].children[1],updatedCopy=pendingTools.children[1].children[0];
+  assert.equal(updatedCopy.disabled,true);
+  await r.run('invoiceReferenceLookup.result');
+  assert.equal(updatedInfo.children[0].textContent,'소싱라이프 주문번호');
+  await updatedInfo.children[1].children[0].onclick();
+  assert.equal(clipboard.at(-1),sourcingNumber);
+  await updatedCopy.onclick();
+  assert.equal(clipboard.at(-1),updatedMessage);
 });
 
 test('legacy verified saves link to the updated rows instead of claiming new inserts',()=>{
