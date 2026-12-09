@@ -69,7 +69,7 @@ Render Docker Web Service에서 이 저장소 `main`을 연결합니다. Dockerf
 | `JUNGPAN_ADMIN_ID` | 중판 로그인 아이디 |
 | `JUNGPAN_ADMIN_PW` | 중판 로그인 비밀번호 |
 | `JUNGPAN_ADMIN_PWD2` | 중판 추가 로그인 값 |
-| `SOURCINGLIFE_ADMIN_ID`, `SOURCINGLIFE_ADMIN_PASSWORD` | 고객 청구 화면에 소싱라이프 주문번호를 표시할 때 사용하는 관리자 로그인 |
+| `SOURCINGLIFE_ADMIN_ID`, `SOURCINGLIFE_ADMIN_PASSWORD` | 고객 청구의 주문번호 조회와 직접수령 출고대기 연동에 사용하는 소싱라이프 관리자 로그인 |
 | `GOOGLE_SERVICE_ACCOUNT_JSON` | 지정 시트 편집 권한만 부여한 서비스 계정 JSON |
 | `GOOGLE_SPREADSHEET_ID` | 대상 시트 ID. 생략 시 기존 작업비 시트 |
 | `RECEIVING_ALLOWED_NETWORKS` | 직접수령 검수에 접속할 사무실 공인 IP 또는 CIDR. 여러 개는 쉼표로 구분 |
@@ -86,7 +86,7 @@ Render Free는 유휴 시 중지될 수 있습니다. 진행 내용은 PostgreSQ
 
 주문번호 옆에서 처리할 주문을 선택합니다. 정상 입고 주문만 선택하면 `출고대기 승인`을, 검수 결과를 직접 판단한 주문이 포함되면 `강제 출고대기`를 사용합니다. 확인창에서 선택한 주문번호를 확인하고 한 번 승인합니다.
 
-Render 서버가 지정 배송지와 주문번호를 다시 확인하고 중판 관리자 출고대기 동작을 실행합니다. 중판의 `출고대기` 목록에서 확인한 주문이 검수 목록에서 빠집니다. 응답이 불확실하면 `전환 결과 확인`에서 중판 상태를 조회합니다. 공개 `/receiving/ready/`는 접속 준비 상태를 반환합니다.
+Render 서버가 지정 배송지와 주문번호를 다시 확인하고 중판 관리자 출고대기 동작을 실행합니다. 소싱라이프 연계 주문은 1688 주문번호와 연결된 실사 링크를 저장한 뒤 `출고준비`를 확인합니다. 연동을 완료하지 못한 주문은 목록에서 `소싱라이프 연동 재시도`를 누를 수 있습니다. 공개 `/receiving/ready/`는 접속 준비 상태를 반환합니다.
 
 ## 로컬 확인
 

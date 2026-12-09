@@ -20,6 +20,7 @@ from django.views.decorators.cache import never_cache
 from django.views.decorators.csrf import csrf_exempt, ensure_csrf_cookie
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
+from . import sourcinglife
 from .domain import DataError, fingerprint
 from .jungpan import BASE, LIST, Jungpan, soup
 from .models import ReceivingInspection
@@ -84,6 +85,7 @@ def parse_orders(html, order_id=None, *, send_type="N"):
         recipient = " ".join(" ".join(t.strip() for t in cells[4].find_all(string=True, recursive=False)).split())
         quantities = next(cells[qty_index].stripped_strings, "").split("/") if qty_index is not None and qty_index < len(cells) else []
         ordered, registered = [count(n) for n in quantities] if len(quantities) == 2 else (None, None)
+        member = row.select_one("span.en10")
         shipping_fields = None
         if order_id and send_type == "N":
             controls = table.select(f'button.btnSend_{seq}[onclick]:not([disabled])')
@@ -97,6 +99,7 @@ def parse_orders(html, order_id=None, *, send_type="N"):
             "memosAvailable": bool(memo and memo.select_one('[name="MgrMemo"]') and memo.select_one('[name="AdmMemo"]')),
             "grouped": "묶인주문" in "".join(cells[2].get_text().split()),
             "orderQuantity": ordered, "registeredQuantity": registered,
+            "sourcingLinked": bool(member and member.get_text(strip=True) == "6788"),
             "shippingFields": shipping_fields,
             "url": BASE + LIST + "&" + urlencode({**FILTER, "shOrdNo": number}),
         })
@@ -243,6 +246,8 @@ def shipping_status(inspection):
         state, message = "failed", "이전 승인 요청이 만료됐습니다. 주문을 다시 선택해 승인해 주세요."
     elif inspection.shipping_state == "sending" and inspection.updated_at < now - CHROME_LEASE:
         state, message = "uncertain", "중판에서 전환 결과를 다시 확인해 주세요."
+    elif inspection.shipping_state == "syncing" and inspection.updated_at < now - CHROME_LEASE:
+        state, message = "sync_pending", "소싱라이프 연동 결과를 다시 확인해 주세요."
     return {"state": state, "message": message, "revision": inspection.evidence_version}
 
 
@@ -259,6 +264,8 @@ def public_review(inspection, version, evidence_version=None):
         record["reviewedAt"] = None
     if inspection.shipping_state == "changed":
         record.update(status="hold", reason=inspection.shipping_note, canReview=True, canInspectPhotos=True)
+    elif inspection.shipping_state in {"sync_pending", "syncing"}:
+        record.update(status="hold", canReview=False, canInspectPhotos=False)
     elif inspection.shipping_state == "sent":
         record.update(status="hold", reason="중판 입고 목록에 다시 표시됐습니다. 현재 출고 상태를 확인해 주세요.",
                       canReview=False, canInspectPhotos=False)
@@ -286,7 +293,7 @@ def current_review(row_review, inspection, version, evidence_version=None):
         shared["memoReference"] = row_review.get("memoReference", False)
         shared["shippingAvailable"] = row_review.get("shippingAvailable", True)
         return shared
-    if inspection and shipping_status(inspection)["state"] in {"queued", "sending", "uncertain", "sent"}:
+    if inspection and shipping_status(inspection)["state"] in {"queued", "sending", "uncertain", "sent", "sync_pending", "syncing"}:
         old = public_review(inspection, inspection.order_version)
         return {**row_review, "status": "hold", "canReview": False, "canInspectPhotos": False, "revision": old["revision"],
                 "shippingState": old["shippingState"], "shippingNote": old["shippingNote"]}
@@ -304,6 +311,12 @@ def load_orders():
         version = order_version(row)
         result.append({"id": row["id"], "recipient": row["recipient"], "url": row["url"], "sameName": counts[row["recipient"]],
                        "orderVersion": version, "review": current_review(initial_review(row), saved.get(row["id"]), version)})
+    pending = ReceivingInspection.objects.filter(shipping_state__in=("sync_pending", "syncing")).exclude(pk__in=saved)
+    for inspection in pending.order_by("-updated_at"):
+        number = inspection.pk
+        result.append({"id": number, "recipient": "", "sameName": 0,
+                       "url": BASE + LIST + "&" + urlencode({**FILTER, "shSendType": "Y", "shOrdNo": number}),
+                       "review": public_review(inspection, inspection.order_version)})
     return result
 
 
@@ -404,7 +417,7 @@ def save_inspection(number, details):
     with transaction.atomic():
         inspection, created = ReceivingInspection.objects.select_for_update().get_or_create(order_id=number, defaults=defaults)
         if not created:
-            if shipping_status(inspection)["state"] in {"queued", "sending", "uncertain", "sent"}:
+            if shipping_status(inspection)["state"] in {"queued", "sending", "uncertain", "sent", "sync_pending", "syncing"}:
                 raise DataError("기존 출고 요청의 중판 상태를 먼저 확인해 주세요.")
             if (defaults["result"].get("source") == "direct" and inspection.result.get("status") == "normal"
                     and inspection.result.get("source") != "direct"):
@@ -476,7 +489,29 @@ def record_direct_review(details, evidence):
     )
 
 
-def send_jungpan_shipping(upstream, row):
+def confirmed_shipping(upstream, row, *, details=None, sync=False):
+    if not row.get("sourcingLinked"):
+        return {"state": "sent", "message": "중판에서 출고대기 상태를 확인했습니다."}
+    if not sync:
+        return {"state": "sync_pending", "message": "중판 출고대기 완료. 소싱라이프 연동을 확인해 주세요."}
+    try:
+        if details is None:
+            details = order_details(upstream, row)
+        numbers = {product["order1688"] for product in details["products"]}
+        trackings = {product["tracking"] for product in details["products"]}
+        if len(numbers) != 1 or len(trackings) != 1:
+            raise DataError("1688 주문과 트래킹이 여러 개입니다. 실사 링크를 직접 확인해 주세요.")
+        tracking = next(iter(trackings))
+        shipment = details["shipments"].get(tracking)
+        if not shipment:
+            raise DataError("이 주문의 중판 실사 링크를 확인해 주세요.")
+        sourcinglife.prepare_shipping(next(iter(numbers)), shipment["url"])
+    except DataError as error:
+        return {"state": "sync_pending", "message": f"중판 출고대기 완료. {error}"}
+    return {"state": "sent", "message": "중판 출고대기와 소싱라이프 실사 링크·출고준비를 확인했습니다."}
+
+
+def send_jungpan_shipping(upstream, row, details):
     fields = row.get("shippingFields")
     if not fields or fields["ORD_SEQ"] != row["seq"]:
         return {"state": "failed", "message": "중판에서 이 주문의 출고대기 동작을 확인하지 못했습니다."}
@@ -495,7 +530,7 @@ def send_jungpan_shipping(upstream, row):
         pass
     try:
         if any(item["seq"] == row["seq"] for item in scoped_orders(upstream, row["id"], send_type="Y")):
-            return {"state": "sent", "message": "중판에서 출고대기 상태를 확인했습니다."}
+            return confirmed_shipping(upstream, row, details=details, sync=True)
     except DataError:
         pass
     if rejected:
@@ -503,12 +538,15 @@ def send_jungpan_shipping(upstream, row):
     return {"state": "uncertain", "message": "중판에서 전환 결과를 확인하지 못했습니다. 전환 결과 확인을 눌러 주세요."}
 
 
-def check_jungpan_shipping(number, inspection=None, *, retry_when_received=False, submit=False):
+def check_jungpan_shipping(number, inspection=None, *, retry_when_received=False, submit=False, sync_only=False):
     try:
         with Jungpan() as upstream:
             upstream.login()
-            if scoped_orders(upstream, number, send_type="Y"):
-                return {"state": "sent", "message": "중판에서 출고대기 상태를 확인했습니다."}
+            waiting = scoped_orders(upstream, number, send_type="Y")
+            if waiting:
+                return confirmed_shipping(upstream, waiting[0], sync=submit or sync_only)
+            if sync_only:
+                return {"state": "sync_pending", "message": "중판 출고대기 목록에서 주문을 확인하지 못했습니다."}
             if retry_when_received and scoped_orders(upstream, number):
                 return {"state": "failed", "message": "중판에 입고완료로 남아 있습니다. 출고대기를 다시 승인할 수 있습니다."}
             if inspection:
@@ -522,10 +560,12 @@ def check_jungpan_shipping(number, inspection=None, *, retry_when_received=False
                             current["review"]["canReview"] and (current["purchaseOptions"]
                             or (inspection.result.get("source") == "direct" and current["jungpanOptions"]))):
                         if submit:
-                            return send_jungpan_shipping(upstream, row)
+                            return send_jungpan_shipping(upstream, row, current)
                         return {"state": "ready", "seq": row["seq"]}
                 return {"state": "changed", "message": "승인 이후 주문·실사·메모가 바뀌었습니다. 다시 확인해 주세요."}
     except DataError as error:
+        if sync_only:
+            return {"state": "sync_pending", "message": str(error)}
         if inspection:
             return {"state": "failed", "message": str(error)}
     return {"state": "uncertain", "message": "중판에서 출고대기 상태를 확인하지 못했습니다. 전환 결과를 다시 확인해 주세요."}
@@ -641,7 +681,7 @@ def review_api(request, number):
 
 
 def finish_shipping(inspection, result):
-    return ReceivingInspection.objects.filter(pk=inspection.pk, shipping_state="sending",
+    return ReceivingInspection.objects.filter(pk=inspection.pk, shipping_state=inspection.shipping_state,
                                               updated_at=inspection.updated_at).update(
         shipping_state=result["state"], shipping_note=result["message"], updated_at=timezone.now())
 
@@ -718,10 +758,11 @@ def approve_api(request, number):
         revision = body["revision"]
         verify_only = body.get("verifyOnly", False)
         force = body.get("force", False)
+        sync_only = body.get("syncOnly", False)
     except (ValueError, KeyError, TypeError, AttributeError):
-        revision, verify_only, force = None, False, False
+        revision, verify_only, force, sync_only = None, False, False, False
     if (not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision)
-            or type(verify_only) is not bool or type(force) is not bool or (force and verify_only)):
+            or any(type(flag) is not bool for flag in (verify_only, force, sync_only)) or sum((verify_only, force, sync_only)) > 1):
         return JsonResponse({"error": "다시 검수한 후 승인해 주세요."}, status=400)
     if force:
         try:
@@ -742,23 +783,31 @@ def approve_api(request, number):
                 return JsonResponse({"error": "검수 결과가 바뀌었습니다. 목록을 다시 조회해 주세요."}, status=409)
         status = shipping_status(inspection)
         state = status["state"]
-        if state in {"sent", "queued", "sending"} or (force and state == "uncertain"):
+        if state in {"queued", "sending", "syncing"} or (force and state == "uncertain"):
+            return JsonResponse(status)
+        if sync_only:
+            if state not in {"sent", "sync_pending"}:
+                return JsonResponse({"error": "중판 출고대기가 확인된 주문의 연동을 재시도할 수 있습니다."}, status=409)
+        elif state in {"sent", "sync_pending"}:
             return JsonResponse(status)
         check_only = verify_only or state == "uncertain"
-        if not (check_only or force) and (state == "changed" or inspection.result.get("status") != "normal"):
+        if not (check_only or force or sync_only) and (state == "changed" or inspection.result.get("status") != "normal"):
             return JsonResponse({"error": "최신 검수 판정이 정상인 주문만 승인할 수 있습니다."}, status=409)
         if force:
             if (inspection.order_version, inspection.evidence_version) != (current["_order"], current["_evidence"]):
                 inspection.order_version, inspection.evidence_version = current["_order"], current["_evidence"]
                 inspection.result = current["review"].copy()
             inspection.result["shippingOverride"] = True
-        elif not check_only:
+        elif not (check_only or sync_only):
             inspection.result.pop("shippingOverride", None)
-        inspection.shipping_state = "sending"
-        inspection.shipping_note = "중판 상태를 확인하고 있습니다." if check_only else "중판에서 출고대기를 처리하고 있습니다."
+        inspection.shipping_state = "syncing" if sync_only else "sending"
+        inspection.shipping_note = ("소싱라이프의 실사 링크와 상태를 확인하고 있습니다." if sync_only else
+                                    "중판 상태를 확인하고 있습니다." if check_only else "중판에서 출고대기를 처리하고 있습니다.")
         inspection.save(update_fields=("shipping_state", "shipping_note", "updated_at", "order_version", "evidence_version", "result"))
 
-    if check_only:
+    if sync_only:
+        result = check_jungpan_shipping(number, sync_only=True)
+    elif check_only:
         result = check_jungpan_shipping(number, retry_when_received=verify_only and state == "uncertain")
     else:
         result = check_jungpan_shipping(number, inspection, submit=True)

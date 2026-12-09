@@ -218,7 +218,7 @@ async function request(url, method = 'GET', body) {
 
 function statusFor(row) {
   const review = row.review;
-  if (['queued', 'uncertain', 'sending', 'failed', 'changed'].includes(review.shippingState)) return 'hold';
+  if (['queued', 'uncertain', 'sending', 'failed', 'changed', 'sync_pending', 'syncing'].includes(review.shippingState)) return 'hold';
   if (row.photoStatus === 'missing') return 'missing';
   if (review.status !== 'pending') return review.status;
   return row.photoStatus === 'available' ? 'pending' : row.photoStatus === 'checking' ? 'checking' : 'unknown';
@@ -226,7 +226,7 @@ function statusFor(row) {
 
 function eligible(row, action) {
   const review = row.review;
-  if (['queued', 'sending', 'uncertain', 'sent'].includes(review.shippingState)) return false;
+  if (['queued', 'sending', 'uncertain', 'sent', 'sync_pending', 'syncing'].includes(review.shippingState)) return false;
   if (action === 'force') return canForce && Boolean(row.orderVersion);
   if (row.photoStatus === 'missing') return false;
   if (action === 'approve') return review.status === 'normal' && Boolean(review.revision) && review.shippingAvailable !== false;
@@ -288,7 +288,7 @@ function reviewSummary(row) {
   const kind = statusFor(row);
   const labels = {normal: '정상 입고', hold: '확인 필요', missing: '실사 미업로드',
     pending: '검수 대기', checking: '실사 확인 중', unknown: '실사 상태 미확인'};
-  const badge = el('strong', labels[kind]);
+  const badge = el('strong', data.shippingState === 'sync_pending' ? '소싱라이프 확인 필요' : labels[kind]);
   badge.className = 'receiving-result ' + kind;
   const reason = data.shippingNote || ({
     normal: '수량 일치 · 옵션 실물 및 원산지 확인',
@@ -308,12 +308,13 @@ function reviewSummary(row) {
   verdict.append(line);
   if (reason) verdict.append(el('p', reason));
   if (data.reviewedAt) verdict.append(el('small', '저장됨 · ' + time.format(new Date(data.reviewedAt))));
-  if (data.shippingState === 'uncertain') {
-    const recheck = el('button', '전환 결과 확인');
+  if (['uncertain', 'sync_pending'].includes(data.shippingState)) {
+    const syncOnly = data.shippingState === 'sync_pending';
+    const recheck = el('button', syncOnly ? '소싱라이프 연동 재시도' : '전환 결과 확인');
     recheck.type = 'button';
     recheck.disabled = busy;
     recheck.className = 'receiving-recheck';
-    recheck.addEventListener('click', () => approveOrders([row], true));
+    recheck.addEventListener('click', () => approveOrders([row], {verifyOnly: !syncOnly, syncOnly}));
     verdict.append(recheck);
   }
   summary.append(metrics, verdict);
@@ -384,6 +385,7 @@ function filterRows() {
 
 function updateRow(item, row) {
   item.querySelector('[data-review]').replaceWith(reviewSummary(row));
+  item.querySelector('details').hidden = ['sync_pending', 'syncing'].includes(row.review.shippingState);
   syncChoice(item, row);
 }
 
@@ -402,6 +404,7 @@ function render() {
     identity.append(target, orderText);
 
     const details = el('details');
+    details.hidden = ['sync_pending', 'syncing'].includes(row.review.shippingState);
     details.append(el('summary', '사진·메모'));
     const content = el('div');
     content.className = 'receiving-details';
@@ -564,23 +567,25 @@ apply.addEventListener('click', () => {
   const batch = confirming;
   confirming = [];
   approval.close();
-  void approveOrders(batch, false, forceApproval);
+  void approveOrders(batch, {force: forceApproval});
 });
 
-async function approveOrders(batch, verifyOnly = false, force = false) {
+async function approveOrders(batch, {verifyOnly = false, force = false, syncOnly = false} = {}) {
   if (busy || !batch.length) return;
   setBusy(true);
   let done = 0;
+  let pendingSync = 0;
   for (const [index, row] of batch.entries()) {
     const item = orders.querySelector('[data-order="' + row.id + '"]');
-    status.textContent = (index + 1) + ' / ' + batch.length + '건 중판 상태를 확인하고 있습니다.';
+    status.textContent = (index + 1) + ' / ' + batch.length +
+      (syncOnly ? '건 소싱라이프 연동을 확인하고 있습니다.' : '건 중판과 소싱라이프 상태를 확인하고 있습니다.');
     selected.delete(row.id);
     try {
       const path = '/receiving/api/orders/' + row.id + '/approve/';
       const revision = verifyOnly ? (await request(path)).revision : force ? row.orderVersion : row.review.revision;
-      let data = await request(path, 'POST', force ? {revision, force: true} : {revision, verifyOnly});
+      let data = await request(path, 'POST', force ? {revision, force: true} : syncOnly ? {revision, syncOnly} : {revision, verifyOnly});
       const deadline = Date.now() + 120000;
-      while (['queued', 'sending'].includes(data.state) && Date.now() < deadline) {
+      while (['queued', 'sending', 'syncing'].includes(data.state) && Date.now() < deadline) {
         status.textContent = data.message;
         await new Promise(resolve => setTimeout(resolve, 1500));
         data = await request(path);
@@ -592,10 +597,12 @@ async function approveOrders(batch, verifyOnly = false, force = false) {
         continue;
       }
       row.review = {...row.review, shippingState: data.state, shippingNote: data.message, revision: data.revision || row.review.revision};
+      if (data.state === 'sync_pending') pendingSync++;
       if (data.state === 'changed') row.review = {...row.review, status: 'hold', canReview: canAnalyze, canInspectPhotos: canAnalyze};
     } catch (error) {
       const confirmedError = [400, 403, 404, 405, 409].includes(error.status);
-      row.review = {...row.review, shippingState: confirmedError ? 'changed' : 'uncertain', shippingNote: error.message};
+      if (syncOnly) pendingSync++;
+      row.review = {...row.review, shippingState: syncOnly ? 'sync_pending' : confirmedError ? 'changed' : 'uncertain', shippingNote: error.message};
       if (confirmedError) row.review = {...row.review, status: 'hold', canReview: false, canInspectPhotos: false};
     }
     updateRow(item, row);
@@ -603,8 +610,10 @@ async function approveOrders(batch, verifyOnly = false, force = false) {
   if (done < batch.length) filter = 'all';
   filterRows();
   setBusy(false);
-  const remaining = batch.length - done;
-  status.textContent = '출고대기 전환 ' + done + '건' + (remaining ? ' · 목록에서 확인 ' + remaining + '건' : '');
+  const remaining = batch.length - done - pendingSync;
+  status.textContent = '출고대기 전환 ' + done + '건' +
+    (pendingSync ? ' · 소싱라이프 연동 확인 ' + pendingSync + '건' : '') +
+    (remaining ? ' · 목록에서 확인 ' + remaining + '건' : '');
   status.tabIndex = -1;
   status.focus();
 }

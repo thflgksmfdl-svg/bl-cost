@@ -391,6 +391,37 @@ class ReceivingTests(TestCase):
         check.refresh_from_db()
         self.assertEqual(check.shipping_state, "changed")
 
+    @patch.dict("os.environ", {"RECEIVING_ALLOWED_NETWORKS": "127.0.0.1/32"})
+    def test_shipping_retries_only_sourcinglife_after_jungpan_has_confirmed(self):
+        from .models import ReceivingInspection
+
+        number, purchase, revision = "209901010005", "3300000000000000001", "a" * 64
+        photo = "https://www.jungpan.com/Admin/1688/Shoot_v.asp?sOrdSeq=73&sOrdNo=&sFrgIvcNo=TRACK73"
+        row = {"id": number, "seq": "73", "sourcingLinked": True,
+               "shippingFields": {"ORD_SEQ": "73", "WAY_CD": "1", "mixtype": "N"},
+               "url": "https://www.jungpan.com/Admin/1688/Order_L.asp"}
+        details = {"_evidence": revision, "review": {"canReview": True}, "purchaseOptions": [{}],
+                   "products": [{"order1688": purchase, "tracking": "TRACK73", "hasPhotos": True}],
+                   "shipments": {"TRACK73": {"url": photo}}}
+        ReceivingInspection.objects.create(order_id=number, order_version="b" * 64, evidence_version=revision,
+                                           result={"status": "normal"})
+        path = f"/receiving/api/orders/{number}/approve/"
+        with patch("ledger.receiving.Jungpan") as connection, patch(
+                "ledger.receiving.scoped_orders", side_effect=[[], [row], [row], [], [row]]), patch(
+                "ledger.receiving.order_details", return_value=details), patch(
+                "ledger.receiving.sourcinglife.prepare_shipping", side_effect=[DataError("링크 확인 실패"), None]) as sync:
+            post = connection.return_value.__enter__.return_value.client.post
+            first = self.client.post(path, {"revision": revision}, content_type="application/json").json()
+            self.assertEqual(first["state"], "sync_pending")
+            self.assertEqual(self.client.get(path).json()["state"], "sync_pending")
+            rows = self.client.get("/receiving/api/orders/").json()["orders"]
+            self.assertEqual([(entry["id"], entry["review"]["shippingState"]) for entry in rows], [(number, "sync_pending")])
+            retry = self.client.post(path, {"revision": revision, "syncOnly": True}, content_type="application/json")
+            self.assertEqual(retry.json()["state"], "sent")
+            post.assert_called_once()
+            self.assertEqual(sync.call_args_list[0].args, (purchase, photo))
+            self.assertEqual(sync.call_args_list[1].args, (purchase, photo))
+
     @patch.dict("os.environ", {"RECEIVING_ALLOWED_NETWORKS": "127.0.0.1/32", "RECEIVING_CHROME_TOKEN": ""})
     def test_force_approval_requires_the_current_order_without_a_normal_review(self):
         from .models import ReceivingInspection
