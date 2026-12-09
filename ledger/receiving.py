@@ -29,6 +29,11 @@ FILTER = {"shStatusCd": "6", "shSendType": "N", "shWareTypeCd": "1", "shPageSize
           "shBeginDay": "2020-01-01", "shEndDay": "2099-12-31"}
 ALIBABA_IMAGES = {"cbu01.alicdn.com", "cbu02.alicdn.com", "img.alicdn.com"}
 PRODUCT_PATH = "/Admin/1688/Order_Pro_V_Data.asp"
+SEND_PATH = "/Admin/1688/action/Order_Send_M.asp"
+SEND_HANDLER = re.compile(
+    r"""fncSend_M\(\s*(?P<quote>['"]?)(?P<seq>[0-9]+)(?P=quote)\s*,\s*(?P<way_quote>['"]?)1(?P=way_quote)\s*,"""
+    r"""\s*(?P<mix_quote>['"])(?P<mix>[YN])(?P=mix_quote)\s*,\s*(?P<kind_quote>['"])[RY](?P=kind_quote)\s*\)\s*;?"""
+)
 CHROME_WAIT = timedelta(seconds=60)
 CHROME_LEASE = timedelta(minutes=2)
 
@@ -79,6 +84,12 @@ def parse_orders(html, order_id=None, *, send_type="N"):
         recipient = " ".join(" ".join(t.strip() for t in cells[4].find_all(string=True, recursive=False)).split())
         quantities = next(cells[qty_index].stripped_strings, "").split("/") if qty_index is not None and qty_index < len(cells) else []
         ordered, registered = [count(n) for n in quantities] if len(quantities) == 2 else (None, None)
+        shipping_fields = None
+        if order_id and send_type == "N":
+            controls = table.select(f'button.btnSend_{seq}[onclick]:not([disabled])')
+            handler = SEND_HANDLER.fullmatch(controls[0]["onclick"].strip()) if len(controls) == 1 else None
+            if handler and handler["seq"] == seq:
+                shipping_fields = {"ORD_SEQ": seq, "WAY_CD": "1", "mixtype": handler["mix"]}
         orders.append({
             "id": number, "seq": seq, "recipient": recipient,
             "managerMemo": field(memo, "MgrMemo"), "adminMemo": admin_memo,
@@ -86,6 +97,7 @@ def parse_orders(html, order_id=None, *, send_type="N"):
             "memosAvailable": bool(memo and memo.select_one('[name="MgrMemo"]') and memo.select_one('[name="AdmMemo"]')),
             "grouped": "묶인주문" in "".join(cells[2].get_text().split()),
             "orderQuantity": ordered, "registeredQuantity": registered,
+            "shippingFields": shipping_fields,
             "url": BASE + LIST + "&" + urlencode({**FILTER, "shOrdNo": number}),
         })
     return orders
@@ -228,7 +240,7 @@ def shipping_status(inspection):
     now = timezone.now()
     state, message = inspection.shipping_state, inspection.shipping_note
     if inspection.shipping_state == "queued" and inspection.updated_at < now - CHROME_WAIT:
-        state, message = "failed", "중판 Chrome이 승인 요청을 받지 못했습니다. 연결을 확인해 주세요."
+        state, message = "failed", "이전 승인 요청이 만료됐습니다. 주문을 다시 선택해 승인해 주세요."
     elif inspection.shipping_state == "sending" and inspection.updated_at < now - CHROME_LEASE:
         state, message = "uncertain", "중판에서 전환 결과를 다시 확인해 주세요."
     return {"state": state, "message": message, "revision": inspection.evidence_version}
@@ -272,7 +284,7 @@ def current_review(row_review, inspection, version, evidence_version=None):
                     result=result, updated_at=timezone.now()):
                 shared.update(result)
         shared["memoReference"] = row_review.get("memoReference", False)
-        shared["shippingAvailable"] = row_review.get("shippingAvailable", bool(chrome_token()))
+        shared["shippingAvailable"] = row_review.get("shippingAvailable", True)
         return shared
     if inspection and shipping_status(inspection)["state"] in {"queued", "sending", "uncertain", "sent"}:
         old = public_review(inspection, inspection.order_version)
@@ -370,7 +382,7 @@ def order_details(upstream, row, *, analyze=False):
         shipment = next(iter(shipments.values()))
         evidence = analyze_photos(purchase, photo_inputs(upstream, shipment), review["memoChecks"])
         review = assessed_review(review, purchase, evidence, len(shipment["photos"]))
-    review["shippingAvailable"] = bool(chrome_token() and (purchase or registered_options))
+    review["shippingAvailable"] = bool(purchase or registered_options)
     version = order_version(row)
     return {"products": products, "purchaseOptions": purchase, "jungpanOptions": registered_options,
             "shipments": shipments, "review": review,
@@ -464,7 +476,34 @@ def record_direct_review(details, evidence):
     )
 
 
-def check_jungpan_shipping(number, inspection=None, *, retry_when_received=False):
+def send_jungpan_shipping(upstream, row):
+    fields = row.get("shippingFields")
+    if not fields or fields["ORD_SEQ"] != row["seq"]:
+        return {"state": "failed", "message": "중판에서 이 주문의 출고대기 동작을 확인하지 못했습니다."}
+    rejected = False
+    try:
+        # Y is Jungpan's administrator approval. R starts a customer request.
+        response = upstream.client.post(SEND_PATH, data={**fields, "sKind": "Y"}, timeout=15,
+                                        headers={"Referer": row["url"], "Origin": BASE,
+                                                 "X-Requested-With": "XMLHttpRequest"})
+        if response.is_success:
+            data = response.json()
+            rejected = isinstance(data, dict) and "status" in data and str(data["status"]) != "200"
+        else:
+            rejected = response.status_code in {400, 401, 403, 404, 405, 422}
+    except (httpx.HTTPError, ValueError):
+        pass
+    try:
+        if any(item["seq"] == row["seq"] for item in scoped_orders(upstream, row["id"], send_type="Y")):
+            return {"state": "sent", "message": "중판에서 출고대기 상태를 확인했습니다."}
+    except DataError:
+        pass
+    if rejected:
+        return {"state": "failed", "message": "중판이 출고대기 요청을 승인하지 않았습니다. 중판 주문 상태를 확인해 주세요."}
+    return {"state": "uncertain", "message": "중판에서 전환 결과를 확인하지 못했습니다. 전환 결과 확인을 눌러 주세요."}
+
+
+def check_jungpan_shipping(number, inspection=None, *, retry_when_received=False, submit=False):
     try:
         with Jungpan() as upstream:
             upstream.login()
@@ -482,6 +521,8 @@ def check_jungpan_shipping(number, inspection=None, *, retry_when_received=False
                     if inspection.result.get("shippingOverride") is True or (
                             current["review"]["canReview"] and (current["purchaseOptions"]
                             or (inspection.result.get("source") == "direct" and current["jungpanOptions"]))):
+                        if submit:
+                            return send_jungpan_shipping(upstream, row)
                         return {"state": "ready", "seq": row["seq"]}
                 return {"state": "changed", "message": "승인 이후 주문·실사·메모가 바뀌었습니다. 다시 확인해 주세요."}
     except DataError as error:
@@ -552,7 +593,7 @@ def orders_api(request, number=None):
     try:
         result = load_order(number) if number else {
             "orders": load_orders(), "photoReviewAvailable": vision_available() and bool(purchase_credentials()),
-            "forceShippingAvailable": bool(chrome_token())}
+            "forceShippingAvailable": True}
     except DataError as error:
         return JsonResponse({"error": str(error)}, status=502)
     if result is None:
@@ -683,8 +724,6 @@ def approve_api(request, number):
             or type(verify_only) is not bool or type(force) is not bool or (force and verify_only)):
         return JsonResponse({"error": "다시 검수한 후 승인해 주세요."}, status=400)
     if force:
-        if not chrome_token():
-            return JsonResponse({"error": "중판 Chrome 연결을 먼저 설정해 주세요."}, status=503)
         try:
             current = load_order(number)
         except DataError as error:
@@ -708,8 +747,6 @@ def approve_api(request, number):
         check_only = verify_only or state == "uncertain"
         if not (check_only or force) and (state == "changed" or inspection.result.get("status") != "normal"):
             return JsonResponse({"error": "최신 검수 판정이 정상인 주문만 승인할 수 있습니다."}, status=409)
-        if not check_only and not chrome_token():
-            return JsonResponse({"error": "중판 Chrome 연결을 먼저 설정해 주세요."}, status=503)
         if force:
             if (inspection.order_version, inspection.evidence_version) != (current["_order"], current["_evidence"]):
                 inspection.order_version, inspection.evidence_version = current["_order"], current["_evidence"]
@@ -717,12 +754,14 @@ def approve_api(request, number):
             inspection.result["shippingOverride"] = True
         elif not check_only:
             inspection.result.pop("shippingOverride", None)
-        inspection.shipping_state = "sending" if check_only else "queued"
-        inspection.shipping_note = "중판 상태를 확인하고 있습니다." if check_only else "중판 Chrome에서 처리할 승인 요청을 기다리고 있습니다."
+        inspection.shipping_state = "sending"
+        inspection.shipping_note = "중판 상태를 확인하고 있습니다." if check_only else "중판에서 출고대기를 처리하고 있습니다."
         inspection.save(update_fields=("shipping_state", "shipping_note", "updated_at", "order_version", "evidence_version", "result"))
 
-    if not check_only:
-        return JsonResponse(shipping_status(inspection), status=202)
-    result = check_jungpan_shipping(number, retry_when_received=verify_only and state == "uncertain")
-    finish_shipping(inspection, result)
-    return JsonResponse(result)
+    if check_only:
+        result = check_jungpan_shipping(number, retry_when_received=verify_only and state == "uncertain")
+    else:
+        result = check_jungpan_shipping(number, inspection, submit=True)
+    if not finish_shipping(inspection, result):
+        return JsonResponse({"error": "승인 요청이 바뀌었습니다. 목록을 다시 조회해 주세요."}, status=409)
+    return JsonResponse({**result, "revision": inspection.evidence_version})

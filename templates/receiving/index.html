@@ -25,10 +25,10 @@
   <div class="receiving-actions" id="receiving-actions" hidden>
     <strong id="receiving-selection"></strong>
     <button id="receiving-assess" type="button" hidden>선택 주문 실사 검수</button>
-    <button class="primary" id="receiving-approve" type="button" hidden>출고대기 승인</button>
+    <button class="primary" id="receiving-approve" type="button" aria-haspopup="dialog" hidden>출고대기 승인</button>
+    <button class="primary" id="receiving-force" type="button" aria-haspopup="dialog" hidden>강제 출고대기</button>
   </div>
   <p role="status" id="receiving-status">입고 주문 조회를 눌러 주세요.</p>
-  <p id="receiving-vision-status" class="receiving-muted" hidden>1688 원본 조회와 실사 자동 검수 연결이 필요합니다.</p>
   <p id="receiving-photo-status" class="receiving-muted" hidden></p>
   <div class="receiving-columns" id="receiving-columns" aria-hidden="true" hidden>
     <span>중판 주문 / 수취인</span><span>주문수량</span><span>입고수량</span><span>검수 결과</span>

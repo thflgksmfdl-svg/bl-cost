@@ -7,6 +7,7 @@ const actions = document.querySelector('#receiving-actions');
 const selection = document.querySelector('#receiving-selection');
 const assess = document.querySelector('#receiving-assess');
 const approve = document.querySelector('#receiving-approve');
+const force = document.querySelector('#receiving-force');
 const approval = document.querySelector('#receiving-confirm');
 const apply = document.querySelector('#receiving-apply');
 const photosDialog = document.querySelector('#receiving-photos');
@@ -223,12 +224,13 @@ function statusFor(row) {
   return row.photoStatus === 'available' ? 'pending' : row.photoStatus === 'checking' ? 'checking' : 'unknown';
 }
 
-function actionFor(row) {
+function eligible(row, action) {
   const review = row.review;
-  if (['queued', 'sending', 'uncertain'].includes(review.shippingState) || row.photoStatus === 'missing') return '';
-  if (review.status === 'normal' && review.revision && review.shippingAvailable !== false) return 'approve';
-  if (canAnalyze && row.photoStatus === 'available' && (review.canInspectPhotos ?? review.canReview)) return 'inspect';
-  return '';
+  if (['queued', 'sending', 'uncertain', 'sent'].includes(review.shippingState)) return false;
+  if (action === 'force') return canForce && Boolean(row.orderVersion);
+  if (row.photoStatus === 'missing') return false;
+  if (action === 'approve') return review.status === 'normal' && Boolean(review.revision) && review.shippingAvailable !== false;
+  return canAnalyze && row.photoStatus === 'available' && (review.canInspectPhotos ?? review.canReview);
 }
 
 function reviewEvidence(review) {
@@ -305,7 +307,6 @@ function reviewSummary(row) {
   }
   verdict.append(line);
   if (reason) verdict.append(el('p', reason));
-  if (kind === 'normal' && data.shippingAvailable === false) verdict.append(el('p', '중판 Chrome 연결 필요'));
   if (data.reviewedAt) verdict.append(el('small', '저장됨 · ' + time.format(new Date(data.reviewedAt))));
   if (data.shippingState === 'uncertain') {
     const recheck = el('button', '전환 결과 확인');
@@ -314,15 +315,6 @@ function reviewSummary(row) {
     recheck.className = 'receiving-recheck';
     recheck.addEventListener('click', () => approveOrders([row], true));
     verdict.append(recheck);
-  } else if (canForce && row.orderVersion && data.status !== 'normal' && !['queued', 'sending', 'sent'].includes(data.shippingState)) {
-    const force = el('button', '강제 출고대기');
-    force.type = 'button';
-    force.disabled = busy;
-    force.className = 'receiving-force';
-    force.setAttribute('aria-label', row.id + ' 강제 출고대기');
-    force.setAttribute('aria-haspopup', 'dialog');
-    force.addEventListener('click', () => showApproval([row], true));
-    verdict.append(force);
   }
   summary.append(metrics, verdict);
   return summary;
@@ -330,12 +322,8 @@ function reviewSummary(row) {
 
 function syncChoice(item, row) {
   const target = item.querySelector('.receiving-choice');
-  const action = actionFor(row);
-  if (!action) {
-    selected.delete(row.id);
-    target.replaceChildren();
-    return;
-  }
+  const selectable = ['approve', 'force', 'inspect'].some(action => eligible(row, action));
+  if (!selectable) selected.delete(row.id);
   let choice = target.firstElementChild;
   if (!choice) {
     choice = el('input');
@@ -347,13 +335,14 @@ function syncChoice(item, row) {
     });
     target.append(choice);
   }
-  choice.setAttribute('aria-label', '주문 ' + row.id + (action === 'approve' ? ' 출고 승인 선택' : ' 실사 검수 선택'));
+  choice.setAttribute('aria-label', '주문 ' + row.id + ' 선택');
   choice.checked = selected.has(row.id);
-  choice.disabled = busy;
+  choice.disabled = busy || !selectable;
 }
 
-function chosen(action) {
-  return rows.filter(row => selected.has(row.id) && actionFor(row) === action);
+function shippingBatch(action) {
+  const batch = rows.filter(row => selected.has(row.id));
+  return batch.every(row => eligible(row, action)) ? batch : [];
 }
 
 function updateOverview() {
@@ -364,16 +353,20 @@ function updateOverview() {
       rows.filter(row => statusFor(row) === key).length);
     button.setAttribute('aria-pressed', String(filter === key));
   }
-  const reviewCount = chosen('inspect').length;
-  const readyCount = chosen('approve').length;
-  actions.hidden = !(reviewCount || readyCount);
-  selection.textContent = (reviewCount + readyCount) + '건 선택';
+  const reviewCount = rows.filter(row => selected.has(row.id) && eligible(row, 'inspect')).length;
+  const readyCount = shippingBatch('approve').length;
+  const forceCount = readyCount ? 0 : shippingBatch('force').length;
+  actions.hidden = !selected.size;
+  selection.textContent = selected.size + '건 선택';
   assess.hidden = !reviewCount;
   assess.disabled = busy;
   assess.textContent = '실사 검수 ' + reviewCount + '건';
   approve.hidden = !readyCount;
   approve.disabled = busy;
   approve.textContent = '출고대기 승인 ' + readyCount + '건';
+  force.hidden = !forceCount;
+  force.disabled = busy;
+  force.textContent = '강제 출고대기 ' + forceCount + '건';
 }
 
 function filterRows() {
@@ -476,7 +469,11 @@ async function checkUploads(run) {
 function setBusy(value) {
   busy = value;
   load.disabled = value;
-  for (const input of orders.querySelectorAll('input[type=checkbox], .receiving-recheck, .receiving-force')) input.disabled = value;
+  for (const item of orders.children) {
+    const row = rows.find(record => record.id === item.dataset.order);
+    if (row) syncChoice(item, row);
+  }
+  for (const button of orders.querySelectorAll('.receiving-recheck')) button.disabled = value;
   updateOverview();
 }
 
@@ -504,7 +501,6 @@ load.addEventListener('click', async () => {
     filter = 'all';
     search.value = '';
     document.querySelector('#receiving-search-tools').hidden = !rows.length;
-    document.querySelector('#receiving-vision-status').hidden = canAnalyze || !rows.length;
     render();
     status.textContent = rows.length ? '' : '입고완료 주문이 없습니다.';
     void checkUploads(photoRun);
@@ -516,7 +512,7 @@ load.addEventListener('click', async () => {
 });
 
 assess.addEventListener('click', async () => {
-  const batch = chosen('inspect');
+  const batch = rows.filter(row => selected.has(row.id) && eligible(row, 'inspect'));
   if (busy || !batch.length) return;
   setBusy(true);
   let saved = 0;
@@ -543,13 +539,13 @@ assess.addEventListener('click', async () => {
   status.textContent = saved + '건 검수 결과를 저장했습니다.' + (saved < batch.length ? ' 완료하지 못한 주문은 목록에서 확인해 주세요.' : '');
 });
 
-function showApproval(batch, force = false) {
+function showApproval(batch, forced = false) {
   if (busy || !batch.length) return;
   confirming = batch;
-  forceApproval = force;
-  document.querySelector('#receiving-confirm-title').textContent = force ? '강제 출고대기 확인' : '출고대기로 넘길 주문';
-  document.querySelector('#receiving-confirm-description').textContent = force ?
-    '아래 주문을 담당자 판단으로 중판 출고대기로 넘깁니다.' :
+  forceApproval = forced;
+  document.querySelector('#receiving-confirm-title').textContent = forced ? '강제 출고대기 확인' : '출고대기로 넘길 주문';
+  document.querySelector('#receiving-confirm-description').textContent = forced ?
+    '선택한 ' + confirming.length + '건을 담당자 판단으로 중판 출고대기로 넘깁니다.' :
     '아래 ' + confirming.length + '건을 중판에서 출고대기로 넘깁니다. 전환을 확인한 주문은 목록에서 빠집니다.';
   document.querySelector('#receiving-confirm-orders').replaceChildren(...confirming.map(row => {
     const item = el('li');
@@ -557,11 +553,12 @@ function showApproval(batch, force = false) {
       el('b', quantity(row.review.receiptQuantity, row.review.unit)));
     return item;
   }));
-  apply.textContent = force ? '강제 출고대기로 넘기기' : confirming.length + '건 출고대기로 넘기기';
+  apply.textContent = confirming.length + (forced ? '건 강제 출고대기로 넘기기' : '건 출고대기로 넘기기');
   approval.showModal();
 }
 
-approve.addEventListener('click', () => showApproval(chosen('approve')));
+approve.addEventListener('click', () => showApproval(shippingBatch('approve')));
+force.addEventListener('click', () => showApproval(shippingBatch('force'), true));
 
 apply.addEventListener('click', () => {
   const batch = confirming;

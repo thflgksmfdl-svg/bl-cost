@@ -50,6 +50,12 @@ class ReceivingTests(TestCase):
         self.assertEqual(found[0]["registeredQuantity"], 4)
         self.assertIsNone(initial_review(found[0])["receiptQuantity"])
         self.assertEqual(parse_orders(page, "202612070002"), [])
+        action = """<tr><td><button class="btnSend_73" onclick='fncSend_M(73,1,"N" , "R");'>출고확인요청</button></td></tr>"""
+        action_page = page.replace("</table>", action + "</table>")
+        self.assertEqual(parse_orders(action_page, "202612070001")[0]["shippingFields"],
+                         {"ORD_SEQ": "73", "WAY_CD": "1", "mixtype": "N"})
+        for invalid in (action_page.replace("fncSend_M(73", "fncSend_M(74"), action_page.replace(action, action * 2)):
+            self.assertIsNone(parse_orders(invalid, "202612070001")[0]["shippingFields"])
         for memo in ("需要贴条码", "条 码"):
             excluded = page.replace("입고 요청", memo)
             self.assertEqual(parse_orders(excluded), [])
@@ -322,13 +328,15 @@ class ReceivingTests(TestCase):
                 inspection.refresh_from_db()
                 self.assertEqual((inspection.result["status"], inspection.shipping_state), ("normal", ""))
 
-    @patch.dict("os.environ", {"RECEIVING_ALLOWED_NETWORKS": "127.0.0.1/32", "RECEIVING_CHROME_TOKEN": "a" * 48})
-    def test_one_staff_approval_can_be_claimed_once_and_requires_waiting_confirmation(self):
+    @patch.dict("os.environ", {"RECEIVING_ALLOWED_NETWORKS": "127.0.0.1/32", "RECEIVING_CHROME_TOKEN": ""})
+    def test_server_approval_submits_the_exact_order_once_and_checks_waiting(self):
         from .models import ReceivingInspection
         from .receiving import order_version, public_review
 
         number = "209901010001"
-        row = {"id": number, "seq": "73", "orderQuantity": 2, "registeredQuantity": 2}
+        fields = {"ORD_SEQ": "73", "WAY_CD": "1", "mixtype": "N"}
+        row = {"id": number, "seq": "73", "orderQuantity": 2, "registeredQuantity": 2,
+               "shippingFields": fields, "url": "https://www.jungpan.com/Admin/1688/Order_L.asp"}
         version = order_version(row)
         revision = "a" * 64
         unrelated = ReceivingInspection.objects.create(order_id="209901010099", order_version=version, evidence_version=revision,
@@ -339,26 +347,23 @@ class ReceivingTests(TestCase):
         self.assertEqual(shared["receiptQuantity"], 2)
         self.assertIsNone(public_review(check, order_version({**row, "managerMemo": "바코드 부착"})))
         path = f"/receiving/api/orders/{number}/approve/"
-        worker = "/receiving/api/chrome/"
-        auth = {"HTTP_AUTHORIZATION": "Bearer " + "a" * 48, "content_type": "application/json"}
         with patch("ledger.receiving.Jungpan") as connection, patch("ledger.receiving.scoped_orders") as read, patch(
             "ledger.receiving.order_details", return_value={"_evidence": revision, "purchaseOptions": [],
                                                              "jungpanOptions": [{"option": "A"}], "review": {"canReview": True}}
         ):
             upstream = connection.return_value.__enter__.return_value
-            self.assertEqual(self.client.post(path, {"revision": "b" * 64}, content_type="application/json").status_code, 409)
-            self.assertEqual(self.client.post(path, {"revision": revision}, content_type="application/json").json()["state"], "queued")
+            upstream.client.post.return_value.json.return_value = {"status": "200"}
+            def approve(revision):
+                return self.client.post(path, {"revision": revision}, content_type="application/json")
+
+            self.assertEqual(approve("b" * 64).status_code, 409)
             read.assert_not_called()
-            self.assertEqual(self.client.post(worker, {"action": "claim"}, content_type="application/json").status_code, 403)
-            read.side_effect = [[], [row], [], [row]]
-            job = self.client.post(worker, {"action": "claim", "id": number}, **auth).json()["job"]
-            self.assertEqual((job["id"], job["seq"]), (number, "73"))
-            self.assertIsNone(self.client.post(worker, {"action": "claim", "id": number}, **auth).json()["job"])
+            read.side_effect = [[], [row], []]
+            self.assertEqual(approve(revision).json()["state"], "uncertain")
+            upstream.client.post.assert_called_once()
+            self.assertEqual(upstream.client.post.call_args.kwargs["data"], {**fields, "sKind": "Y"})
             unrelated.refresh_from_db()
             self.assertEqual(unrelated.shipping_state, "queued")
-            complete = {"action": "complete", "id": number, "claim": job["claim"], "outcome": "done"}
-            self.assertEqual(self.client.post(worker, {**complete, "claim": "stale"}, **auth).status_code, 409)
-            self.assertEqual(self.client.post(worker, complete, **auth).json()["state"], "uncertain")
             self.assertEqual(self.client.get(path).json()["state"], "uncertain")
             read.side_effect = [[], [row]]
             self.assertEqual(self.client.post(path, {"revision": revision, "verifyOnly": True},
@@ -366,8 +371,8 @@ class ReceivingTests(TestCase):
             read.side_effect = [[row]]
             self.assertEqual(self.client.post(path, {"revision": revision, "verifyOnly": True},
                                               content_type="application/json").json()["state"], "sent")
-            self.assertEqual(self.client.post(path, {"revision": revision}, content_type="application/json").json()["state"], "sent")
-            upstream.client.post.assert_not_called()
+            self.assertEqual(approve(revision).json()["state"], "sent")
+            upstream.client.post.assert_called_once()
 
     @patch.dict("os.environ", {"RECEIVING_ALLOWED_NETWORKS": "127.0.0.1/32", "RECEIVING_CHROME_TOKEN": "a" * 48})
     def test_browser_job_is_not_issued_after_order_evidence_changes(self):
@@ -386,34 +391,34 @@ class ReceivingTests(TestCase):
         check.refresh_from_db()
         self.assertEqual(check.shipping_state, "changed")
 
-    @patch.dict("os.environ", {"RECEIVING_ALLOWED_NETWORKS": "127.0.0.1/32", "RECEIVING_CHROME_TOKEN": "a" * 48})
+    @patch.dict("os.environ", {"RECEIVING_ALLOWED_NETWORKS": "127.0.0.1/32", "RECEIVING_CHROME_TOKEN": ""})
     def test_force_approval_requires_the_current_order_without_a_normal_review(self):
         from .models import ReceivingInspection
 
         revision, version = "a" * 64, "b" * 64
         number = "209901010003"
-        row = {"id": number, "seq": "73"}
+        row = {"id": number, "seq": "73", "shippingFields": {"ORD_SEQ": "73", "WAY_CD": "1", "mixtype": "N"},
+               "url": "https://www.jungpan.com/Admin/1688/Order_L.asp"}
         current = {"_order": version, "_evidence": revision, "review": initial_review({"orderQuantity": 5})}
         current["review"].update(status="hold", canReview=False)
         path = f"/receiving/api/orders/{number}/approve/"
-        worker = "/receiving/api/chrome/"
-        auth = {"HTTP_AUTHORIZATION": "Bearer " + "a" * 48, "content_type": "application/json"}
-        with patch("ledger.receiving.load_order", return_value=current), patch("ledger.receiving.Jungpan"), patch(
-                "ledger.receiving.scoped_orders", side_effect=[[], [row], [], [row]]), patch(
+        with patch("ledger.receiving.load_order", return_value=current), patch("ledger.receiving.Jungpan") as connection, patch(
+                "ledger.receiving.scoped_orders", side_effect=[[], [row], [], [row], [row]]), patch(
                 "ledger.receiving.order_details", side_effect=[{**current, "_evidence": "c" * 64}, current]):
+            post = connection.return_value.__enter__.return_value.client.post
             self.assertEqual(self.client.post(path, {"revision": version}, content_type="application/json").status_code, 409)
             self.assertEqual(self.client.post(path, {"revision": revision, "force": True},
                                               content_type="application/json").status_code, 409)
             force = {"revision": version, "force": True}
             response = self.client.post(path, force, content_type="application/json")
             self.assertEqual((response.status_code, response.json()["state"], response.json()["revision"]),
-                             (202, "queued", revision))
-            self.assertIsNone(self.client.post(worker, {"action": "claim", "id": number}, **auth).json()["job"])
-            self.assertEqual(self.client.get(path).json()["state"], "changed")
-            self.assertEqual(self.client.post(path, force, content_type="application/json").status_code, 202)
-            job = self.client.post(worker, {"action": "claim", "id": number}, **auth).json()["job"]
-            self.assertEqual((job["id"], job["seq"]), (number, "73"))
-            self.assertEqual(self.client.post(path, force, content_type="application/json").json()["state"], "sending")
+                             (200, "changed", revision))
+            post.assert_not_called()
+            response = self.client.post(path, force, content_type="application/json")
+            self.assertEqual(response.json()["state"], "sent")
+            self.assertEqual(post.call_args.kwargs["data"], {**row["shippingFields"], "sKind": "Y"})
+            self.assertEqual(self.client.post(path, force, content_type="application/json").json()["state"], "sent")
+            post.assert_called_once()
             inspection = ReceivingInspection.objects.get(pk=number)
             self.assertEqual(inspection.result["status"], "hold")
             ReceivingInspection.objects.filter(pk=number).update(shipping_state="uncertain")
