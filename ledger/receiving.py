@@ -384,20 +384,26 @@ def order_details(upstream, row, *, analyze=False):
     ordered = sum(p["quantity"] for p in purchase) if len(units) == 1 else None
     if ordered is not None:
         review.update(orderQuantity=ordered, orderSource="1688 원본 기준", unit=next(iter(units)))
+    options = purchase or registered_options
     if review["canInspectPhotos"] and (analyze or purchase):
         reason = ""
-        if not purchase:
-            reason = "1688 원본 주문의 구매 옵션을 확인하지 못했습니다."
-        elif len(purchase) > 8 or ordered is None:
+        if not options:
+            reason = "1688 원본과 중판에서 검수 기준으로 쓸 주문 옵션을 확인하지 못했습니다."
+        elif len(options) > 8 or (purchase and ordered is None):
             reason = "구매 옵션의 구성이나 수량 단위를 사람이 확인해야 합니다."
-        elif ordered != row["orderQuantity"]:
+        elif purchase and ordered != row["orderQuantity"]:
             reason = "1688 원본 주문과 중판 주문의 수량이 다릅니다."
+        elif not purchase:
+            names = {option["option"] for option in options}
+            if "" in names or len(names) != len(options) or sum(option["quantity"] for option in options) != row["orderQuantity"]:
+                reason = "중판의 옵션 이름과 옵션별 주문수량을 확인해 주세요."
         if reason:
             review.update(status="hold", reason=reason, canReview=False, canInspectPhotos=False)
     if analyze and review["canInspectPhotos"]:
         shipment = next(iter(shipments.values()))
-        evidence = analyze_photos(purchase, photo_inputs(upstream, shipment), review["memoChecks"])
-        review = assessed_review(review, purchase, evidence, len(shipment["photos"]))
+        evidence = analyze_photos(options, photo_inputs(upstream, shipment), review["memoChecks"])
+        base = review if purchase else {**review, "orderSource": "중판 옵션 등록 기준", "source": "jungpan"}
+        review = assessed_review(base, options, evidence, len(shipment["photos"]))
     review["shippingAvailable"] = bool(purchase or registered_options)
     version = order_version(row)
     return {"products": products, "purchaseOptions": purchase, "jungpanOptions": registered_options,
@@ -567,7 +573,7 @@ def check_jungpan_shipping(number, inspection=None, *, retry_when_received=False
                 if current["_evidence"] == inspection.evidence_version:
                     if inspection.result.get("shippingOverride") is True or (
                             current["review"]["canReview"] and (current["purchaseOptions"]
-                            or (inspection.result.get("source") == "direct" and current["jungpanOptions"]))):
+                            or (inspection.result.get("source") in {"direct", "jungpan"} and current["jungpanOptions"]))):
                         if submit:
                             return send_jungpan_shipping(upstream, row, current)
                         return {"state": "ready", "seq": row["seq"]}
@@ -641,7 +647,7 @@ def orders_api(request, number=None):
         return JsonResponse({"error": "중판 주문번호 12자리를 확인해 주세요."}, status=400)
     try:
         result = load_order(number) if number else {
-            "orders": load_orders(), "photoReviewAvailable": vision_available() and bool(purchase_credentials()),
+            "orders": load_orders(), "photoReviewAvailable": vision_available(),
             "forceShippingAvailable": True}
     except DataError as error:
         return JsonResponse({"error": str(error)}, status=502)
@@ -667,11 +673,8 @@ def review_api(request, number):
     if not isinstance(body, dict) or ("direct" in body and not isinstance(body["direct"], dict)):
         return JsonResponse({"error": "검수 요청 형식을 확인해 주세요."}, status=400)
     direct = body.get("direct")
-    if direct is None:
-        if not vision_available():
-            return JsonResponse({"error": "입고 실사 자동 검수가 연결되지 않았습니다."}, status=503)
-        if not purchase_credentials():
-            return JsonResponse({"error": "1688 원본 주문 조회가 연결되지 않았습니다."}, status=503)
+    if direct is None and not vision_available():
+        return JsonResponse({"error": "입고 실사 자동 검수가 연결되지 않았습니다."}, status=503)
     try:
         result = load_order(number, analyze=direct is None)
         if result is None:

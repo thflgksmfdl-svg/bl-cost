@@ -247,9 +247,12 @@ function reviewEvidence(review) {
     ['옵션 실물', review.optionStatus === 'confirmed' ? '확인' : '미확인', 'options'],
     ['원산지', review.originStatus === 'confirmed' ? '확인' : '미확인', 'origin'],
   ];
+  if (review.conditionIssue) {
+    checks.push(['상품 상태', review.conditionIssue === 'damage' ? '파손 확인' : '오염 확인', 'condition']);
+  }
   if (review.memoReference && review.memoStatus !== 'manual') {
     checks.push(['메모', '참고', 'condition']);
-  } else if (review.memoStatus && review.memoStatus !== 'none') {
+  } else if (['confirmed', 'manual'].includes(review.memoStatus)) {
     checks.push(['메모 요청', review.memoStatus === 'confirmed' ? '확인' : '확인 필요', 'condition']);
   }
   for (const [name, label, key] of checks) {
@@ -293,13 +296,13 @@ function reviewSummary(row) {
   verdict.className = 'receiving-verdict';
   const kind = statusFor(row);
   const labels = {normal: '정상 입고', hold: '확인 필요', missing: '실사 미업로드',
-    pending: '검수 대기', checking: '실사 확인 중', unknown: '실사 상태 미확인'};
+    pending: canAnalyze ? '검수 대기' : '실사 검수 연결 필요', checking: '실사 확인 중', unknown: '실사 상태 미확인'};
   const badge = el('strong', data.shippingState === 'sync_pending' ? '소싱라이프 확인 필요' : labels[kind]);
   badge.className = 'receiving-result ' + kind;
   const reason = data.shippingNote || ({
     normal: '수량 일치 · 옵션 실물 및 원산지 확인',
     missing: '중판 실사보기 버튼 없음',
-    pending: '실사가 등록됐고 검수 결과는 아직 저장되지 않았습니다.',
+    pending: canAnalyze ? '주문을 선택해 실사 검수를 실행해 주세요.' : '실사가 등록됐습니다. 자동 검수 연결을 확인해 주세요.',
     checking: '',
     unknown: '사진·메모에서 등록 여부를 확인해 주세요.',
   }[kind] ?? data.reason);

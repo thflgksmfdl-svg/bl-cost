@@ -225,7 +225,13 @@ class ReceivingTests(TestCase):
         evidence = {"options": [{"index": 1, "quantity": 2, "complete": True, "quantityPhotos": [1],
                                  "visible": True, "photos": [1]}], "origin": {"text": "Made in China", "photos": [2]},
                     "specialReview": False}
-        self.assertEqual(assessed_review(routine, products, evidence, 2)["status"], "hold")
+        pending = assessed_review(routine, products, evidence, 2)
+        self.assertEqual((pending["status"], pending["reason"]),
+                         ("hold", "사진에서 파손·오염 여부를 확인하지 못했습니다."))
+        evidence["condition"] = {"ok": False, "issue": "dirt", "photos": [1]}
+        defect = assessed_review(routine, products, evidence, 2)
+        self.assertEqual((defect["status"], defect["reason"]), ("hold", "실사에서 오염을 확인했습니다."))
+        self.assertEqual(defect["evidence"]["condition"], [1])
         evidence["condition"] = {"ok": True, "photos": [1]}
         self.assertEqual(assessed_review(memo, products, evidence, 2)["status"], "hold")
         checked = assessed_review(routine, products, evidence, 2)
@@ -246,7 +252,7 @@ class ReceivingTests(TestCase):
         evidence = {"total": {"quantity": 220, "complete": True, "photos": [1]},
                     "options": [{"index": 1, "visible": True, "photos": [1]}, {"index": 2, "visible": True, "photos": [2]}],
                     "origin": {"text": "Made in China", "photos": [3]}, "specialReview": False}
-        self.assertEqual(assessed_review(review, options, evidence, 3)["status"], "hold")
+        self.assertEqual(assessed_review(review, options, evidence, 3)["status"], "normal")
 
         details = {"review": review, "products": [{"tracking": "TEST", "order1688": "9000000000000000003"}],
                    "purchaseOptions": [], "jungpanOptions": options, "shipments": {"TEST": {"photos": ["a", "b", "c"]}}}
@@ -279,11 +285,26 @@ class ReceivingTests(TestCase):
     def test_sizes_and_sampling_memos_allow_review_of_larger_photo_sets(self):
         products = [{"quantity": "18"}]
         for note, count in (("数量检查 按颜色 尺码 需要分类 详细检查", 17),
-                            ("数量检查 按颜色 需要分类 每个拿出5个 详细检查", 14)):
+                            ("数量检查 按颜色 需要分类 每个拿出5个 详细检查", 14),
+                            ("数量检查 按颜色、纯度 需要分类 每个拿出20个 详细检查", 7),
+                            ("数量检查 按照顏色和材質 分類 每種抽出5对 詳細檢查", 6)):
             with self.subTest(note=note):
                 review = initial_review({"orderQuantity": 18, "adminMemo": note}, products, photo_count=count)
                 self.assertEqual((review["status"], review["canInspectPhotos"], review["memoReference"]),
                                  ("pending", True, True))
+                manual = initial_review({"orderQuantity": 18, "adminMemo": note + " 另行贴标"},
+                                        products, photo_count=count)
+                self.assertEqual((manual["status"], manual["memoStatus"]), ("hold", "manual"))
+
+    def test_confirmed_quantity_difference_is_shown_even_with_a_manual_memo(self):
+        options = [{"option": name, "quantity": 100} for name in ("3mm", "4mm", "5mm")]
+        order = {"orderQuantity": 300, "managerMemo": "별도 포장 요청"}
+        evidence = {"total": {"quantity": 301, "complete": True, "photos": [1, 2, 3]}}
+        result = assessed_review(initial_review(order), options, evidence, 3)
+        self.assertEqual((result["quantityStatus"], result["memoStatus"], result["receiptQuantity"]),
+                         ("different", "manual", 301))
+        self.assertEqual(result["reason"], "실사에서 확인한 수량이 주문수량과 다릅니다.")
+        self.assertEqual(result["optionQuantities"], [None, None, None])
 
     def test_direct_review_keeps_separate_count_photos_and_visibility(self):
         from .receiving import record_direct_review
@@ -486,6 +507,35 @@ class ReceivingTests(TestCase):
             response["result"]["baseInfo"]["idOfStr"] = "9000000000000000005"
             self.assertEqual(purchase_options(number, ("123", "test-secret", "test-token")), [])
 
+    def test_photo_analysis_uses_verified_registered_options_without_1688_credentials(self):
+        from .receiving import order_details
+
+        row = {"id": "209901010001", "seq": "73", "orderQuantity": 3, "registeredQuantity": 3,
+               "managerMemo": "", "adminMemo": "数量检查 确认有无破损 脏污"}
+        products = [{"order1688": "9000000000000000003", "tracking": "TRACK", "quantity": "3", "hasPhotos": True}]
+        options = [{"option": "회색 · M", "quantity": 3, "reference": ""}]
+        photos = ["photo1", "photo2"]
+        evidence = {"options": [{"index": 1, "quantity": 3, "complete": True, "quantityPhotos": [1],
+                                 "visible": True, "photos": [1]}], "origin": {"text": "Made in China", "photos": [2]},
+                    "condition": {"ok": True, "photos": [1]}, "specialReview": False}
+        with (
+            patch("ledger.receiving.purchase_credentials", return_value=None),
+            patch("ledger.receiving.parse_products", return_value=products),
+            patch("ledger.receiving.parse_registered_options", return_value=options) as registered,
+            patch("ledger.receiving.parse_photos", return_value=photos),
+            patch("ledger.receiving.photo_inputs", return_value=photos),
+            patch("ledger.receiving.analyze_photos", return_value=evidence) as analyze,
+        ):
+            detail = order_details(MagicMock(), row, analyze=True)
+            self.assertEqual(detail["purchaseOptions"], [])
+            self.assertEqual((detail["review"]["status"], detail["review"]["source"], detail["review"]["receiptQuantity"]),
+                             ("normal", "jungpan", 3))
+            analyze.assert_called_once_with(options, photos, ["quantity", "condition"])
+            registered.return_value = [{**options[0], "quantity": 4}]
+            detail = order_details(MagicMock(), row, analyze=True)
+            self.assertEqual((detail["review"]["status"], detail["review"]["canInspectPhotos"]), ("hold", False))
+            analyze.assert_called_once()
+
     @override_settings(PRODUCTION=True)
     @patch.dict("os.environ", {"RECEIVING_ALLOWED_NETWORKS": "192.0.2.33/32", "OPENAI_API_KEY": ""})
     def test_photo_review_requires_office_csrf_and_configured_model(self):
@@ -499,10 +549,6 @@ class ReceivingTests(TestCase):
         self.assertEqual(client.post(path, HTTP_X_CSRFTOKEN=token, **office).status_code, 503)
         with patch("ledger.receiving.vision_available", return_value=True), patch(
             "ledger.receiving.purchase_credentials", return_value=None
-        ):
-            self.assertIn("1688 원본", client.post(path, HTTP_X_CSRFTOKEN=token, **office).json()["error"])
-        with patch("ledger.receiving.vision_available", return_value=True), patch(
-            "ledger.receiving.purchase_credentials", return_value=("123", "test-secret", "test-token")
         ), patch(
             "ledger.receiving.load_order", return_value={"review": {"status": "normal", "receiptQuantity": 4},
                                                          "_order": "r" * 64, "_evidence": "e" * 64}
