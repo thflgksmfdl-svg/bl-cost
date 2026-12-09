@@ -175,7 +175,10 @@ def assessed_review(review, products, observation, photo_count):
                         "condition": condition.get("ok") is True and bool(condition_photos)}
     memo_status = review.get("memoStatus", "none")
     if memo_status == "pending":
-        memo_status = "confirmed" if all(available_checks[name] for name in review["memoChecks"]) else "manual"
+        if all(available_checks[name] for name in review["memoChecks"]):
+            memo_status = "confirmed"
+        elif not review.get("memoReference") or ("condition" in review["memoChecks"] and not available_checks["condition"]):
+            memo_status = "manual"
     normal = (review["canReview"] and quantity_state == "matched" and option_ok and origin_ok and memo_status != "manual"
               and observation.get("specialReview") is False)
     if normal:

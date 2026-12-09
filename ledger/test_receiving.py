@@ -283,7 +283,7 @@ class ReceivingTests(TestCase):
         from .receiving import record_direct_review
 
         details = {
-            "review": initial_review({"orderQuantity": 5}),
+            "review": initial_review({"orderQuantity": 5, "adminMemo": "数量检查 按颜色 尺码 需要分类 详细检查"}),
             "products": [{"tracking": "TEST", "order1688": "9000000000000000003"}],
             "purchaseOptions": [], "jungpanOptions": [{"option": "L", "quantity": 2}, {"option": "2XL", "quantity": 3}],
             "shipments": {"TEST": {"photos": ["a", "b", "c", "d", "e"]}},
@@ -295,6 +295,7 @@ class ReceivingTests(TestCase):
         record_direct_review(details, evidence)
         result = details["review"]
         self.assertEqual((result["status"], result["quantityStatus"], result["receiptQuantity"]), ("hold", "different", 5))
+        self.assertNotEqual(result["memoStatus"], "manual")
         self.assertEqual(result["optionChecks"], [
             {"receivedQuantity": 1, "visible": False, "photos": [1]},
             {"receivedQuantity": 4, "visible": True, "photos": [2, 3, 4]},
