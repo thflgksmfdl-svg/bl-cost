@@ -248,7 +248,10 @@ def shipping_status(inspection):
         state, message = "uncertain", "중판에서 전환 결과를 다시 확인해 주세요."
     elif inspection.shipping_state == "syncing" and inspection.updated_at < now - CHROME_LEASE:
         state, message = "sync_pending", "소싱라이프 연동 결과를 다시 확인해 주세요."
-    return {"state": state, "message": message, "revision": inspection.evidence_version}
+    status = {"state": state, "message": message, "revision": inspection.evidence_version}
+    if state in {"sent", "sync_pending"} and inspection.result.get("shippingResult"):
+        status["shippingResult"] = inspection.result["shippingResult"]
+    return status
 
 
 def public_review(inspection, version, evidence_version=None):
@@ -490,25 +493,31 @@ def record_direct_review(details, evidence):
 
 
 def confirmed_shipping(upstream, row, *, details=None, sync=False):
-    if not row.get("sourcingLinked"):
-        return {"state": "sent", "message": "중판에서 출고대기 상태를 확인했습니다."}
-    if not sync:
-        return {"state": "sync_pending", "message": "중판 출고대기 완료. 소싱라이프 연동을 확인해 주세요."}
+    confirmation = {"jungpanStatus": "출고대기", "order1688Numbers": []}
     try:
-        if details is None:
+        if details is None and sync and row.get("sourcingLinked"):
             details = order_details(upstream, row)
-        numbers = {product["order1688"] for product in details["products"]}
-        trackings = {product["tracking"] for product in details["products"]}
+        products = (details or {}).get("products", [])
+        numbers = {product["order1688"] for product in products}
+        confirmation["order1688Numbers"] = sorted(n for n in numbers if isinstance(n, str) and re.fullmatch(r"[0-9]{10,24}", n))
+        if not row.get("sourcingLinked"):
+            return {"state": "sent", "message": "중판에서 출고대기 상태를 확인했습니다.", "shippingResult": confirmation}
+        if not sync:
+            return {"state": "sync_pending", "message": "중판 출고대기 완료. 소싱라이프 연동을 확인해 주세요.",
+                    "shippingResult": confirmation}
+        trackings = {product["tracking"] for product in products}
         if len(numbers) != 1 or len(trackings) != 1:
             raise DataError("1688 주문과 트래킹이 여러 개입니다. 실사 링크를 직접 확인해 주세요.")
         tracking = next(iter(trackings))
         shipment = details["shipments"].get(tracking)
         if not shipment:
             raise DataError("이 주문의 중판 실사 링크를 확인해 주세요.")
-        sourcinglife.prepare_shipping(next(iter(numbers)), shipment["url"])
+        sourcing_status = sourcinglife.prepare_shipping(next(iter(numbers)), shipment["url"])
+        confirmation["sourcingStatus"] = sourcing_status
     except DataError as error:
-        return {"state": "sync_pending", "message": f"중판 출고대기 완료. {error}"}
-    return {"state": "sent", "message": "중판 출고대기와 소싱라이프 실사 링크·출고준비를 확인했습니다."}
+        return {"state": "sync_pending", "message": f"중판 출고대기 완료. {error}", "shippingResult": confirmation}
+    return {"state": "sent", "message": f"중판 출고대기와 소싱라이프 실사 링크·{sourcing_status}를 확인했습니다.",
+            "shippingResult": confirmation}
 
 
 def send_jungpan_shipping(upstream, row, details):
@@ -681,9 +690,14 @@ def review_api(request, number):
 
 
 def finish_shipping(inspection, result):
+    saved = inspection.result.copy()
+    if "shippingResult" in result:
+        saved["shippingResult"] = result["shippingResult"]
+    else:
+        saved.pop("shippingResult", None)
     return ReceivingInspection.objects.filter(pk=inspection.pk, shipping_state=inspection.shipping_state,
                                               updated_at=inspection.updated_at).update(
-        shipping_state=result["state"], shipping_note=result["message"], updated_at=timezone.now())
+        result=saved, shipping_state=result["state"], shipping_note=result["message"], updated_at=timezone.now())
 
 
 @csrf_exempt

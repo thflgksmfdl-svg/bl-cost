@@ -409,15 +409,19 @@ class ReceivingTests(TestCase):
         with patch("ledger.receiving.Jungpan") as connection, patch(
                 "ledger.receiving.scoped_orders", side_effect=[[], [row], [row], [], [row]]), patch(
                 "ledger.receiving.order_details", return_value=details), patch(
-                "ledger.receiving.sourcinglife.prepare_shipping", side_effect=[DataError("링크 확인 실패"), None]) as sync:
+                "ledger.receiving.sourcinglife.prepare_shipping", side_effect=[DataError("링크 확인 실패"), "출고준비"]) as sync:
             post = connection.return_value.__enter__.return_value.client.post
             first = self.client.post(path, {"revision": revision}, content_type="application/json").json()
             self.assertEqual(first["state"], "sync_pending")
+            self.assertEqual(first["shippingResult"], {"jungpanStatus": "출고대기", "order1688Numbers": [purchase]})
             self.assertEqual(self.client.get(path).json()["state"], "sync_pending")
             rows = self.client.get("/receiving/api/orders/").json()["orders"]
             self.assertEqual([(entry["id"], entry["review"]["shippingState"]) for entry in rows], [(number, "sync_pending")])
             retry = self.client.post(path, {"revision": revision, "syncOnly": True}, content_type="application/json")
             self.assertEqual(retry.json()["state"], "sent")
+            confirmation = {**first["shippingResult"], "sourcingStatus": "출고준비"}
+            self.assertEqual(retry.json()["shippingResult"], confirmation)
+            self.assertEqual(self.client.get(path).json()["shippingResult"], confirmation)
             post.assert_called_once()
             self.assertEqual(sync.call_args_list[0].args, (purchase, photo))
             self.assertEqual(sync.call_args_list[1].args, (purchase, photo))

@@ -10,6 +10,12 @@ const approve = document.querySelector('#receiving-approve');
 const force = document.querySelector('#receiving-force');
 const approval = document.querySelector('#receiving-confirm');
 const apply = document.querySelector('#receiving-apply');
+const progressDialog = document.querySelector('#receiving-progress');
+const progressTitle = document.querySelector('#receiving-progress-title');
+const progressOrder = document.querySelector('#receiving-progress-order');
+const progressCount = document.querySelector('#receiving-progress-count');
+const progressState = document.querySelector('#receiving-progress-state');
+const outcomeDialog = document.querySelector('#receiving-outcome');
 const photosDialog = document.querySelector('#receiving-photos');
 const photoStatus = document.querySelector('#receiving-photo-status');
 const empty = document.querySelector('#receiving-empty');
@@ -570,50 +576,94 @@ apply.addEventListener('click', () => {
   void approveOrders(batch, {force: forceApproval});
 });
 
+function showShippingOutcome(results, {verifyOnly, syncOnly}) {
+  const sent = results.filter(result => result.state === 'sent');
+  const linked = sent.filter(result => result.shippingResult?.sourcingStatus).length;
+  const pending = results.filter(result => result.state === 'sync_pending').length;
+  const other = results.length - sent.length - pending;
+  const title = sent.length !== results.length ? '출고 처리 결과' :
+    syncOnly ? '소싱라이프 연동 완료' : verifyOnly ? '출고 상태 확인 완료' : '출고대기 처리 완료';
+  document.querySelector('#receiving-outcome-title').textContent = title;
+  document.querySelector('#receiving-outcome-orders').replaceChildren(...results.map(result => {
+    const item = el('li');
+    const proof = result.shippingResult;
+    const numbers = proof?.order1688Numbers || [];
+    item.append(el('small', numbers.length ? '1688 주문번호' : '중판 주문번호'),
+      el('strong', numbers.length ? numbers.join(', ') : result.id));
+    const middle = proof?.jungpanStatus || (result.state === 'sent' ? '출고대기' : '');
+    const sourcing = proof?.sourcingStatus || (result.state === 'sync_pending' ? '확인 필요' : '');
+    const states = el('dl');
+    for (const [label, value] of [['중판', middle], ['소싱라이프', sourcing]]) {
+      if (!value) continue;
+      const pair = el('div');
+      pair.append(el('dt', label), el('dd', value));
+      states.append(pair);
+    }
+    if (states.childElementCount) item.append(states);
+    if (result.state !== 'sent' && result.message) item.append(el('p', result.message));
+    return item;
+  }));
+  status.textContent = [
+    linked ? '중판·소싱라이프 출고 처리 완료 ' + linked + '건' : '',
+    sent.length > linked ? '중판 출고대기 확인 ' + (sent.length - linked) + '건' : '',
+    pending ? '소싱라이프 연동 확인 필요 ' + pending + '건' : '',
+    other ? '출고 상태 확인 필요 ' + other + '건' : '',
+  ].filter(Boolean).join(' · ');
+  outcomeDialog.showModal();
+}
+
+outcomeDialog.addEventListener('close', () => {
+  status.tabIndex = -1;
+  status.focus();
+});
+
 async function approveOrders(batch, {verifyOnly = false, force = false, syncOnly = false} = {}) {
   if (busy || !batch.length) return;
   setBusy(true);
-  let done = 0;
-  let pendingSync = 0;
-  for (const [index, row] of batch.entries()) {
-    const item = orders.querySelector('[data-order="' + row.id + '"]');
-    status.textContent = (index + 1) + ' / ' + batch.length +
-      (syncOnly ? '건 소싱라이프 연동을 확인하고 있습니다.' : '건 중판과 소싱라이프 상태를 확인하고 있습니다.');
-    selected.delete(row.id);
-    try {
-      const path = '/receiving/api/orders/' + row.id + '/approve/';
-      const revision = verifyOnly ? (await request(path)).revision : force ? row.orderVersion : row.review.revision;
-      let data = await request(path, 'POST', force ? {revision, force: true} : syncOnly ? {revision, syncOnly} : {revision, verifyOnly});
-      const deadline = Date.now() + 120000;
-      while (['queued', 'sending', 'syncing'].includes(data.state) && Date.now() < deadline) {
-        status.textContent = data.message;
-        await new Promise(resolve => setTimeout(resolve, 1500));
-        data = await request(path);
+  status.textContent = '';
+  const results = [];
+  progressTitle.textContent = syncOnly ? '소싱라이프 연동 중' : verifyOnly ? '출고 상태 확인 중' : '출고대기로 전환 중';
+  try {
+    for (const [index, row] of batch.entries()) {
+      const item = orders.querySelector('[data-order="' + row.id + '"]');
+      progressOrder.textContent = '중판 주문 ' + row.id;
+      progressCount.textContent = (index + 1) + ' / ' + batch.length + '건';
+      progressState.textContent = syncOnly ? '실사 링크와 소싱라이프 주문 상태를 확인하고 있습니다.' :
+        '중판 출고 상태와 소싱라이프 연동을 확인하고 있습니다.';
+      if (index === 0) progressDialog.showModal();
+      selected.delete(row.id);
+      try {
+        const path = '/receiving/api/orders/' + row.id + '/approve/';
+        const revision = verifyOnly ? (await request(path)).revision : force ? row.orderVersion : row.review.revision;
+        let data = await request(path, 'POST', force ? {revision, force: true} : syncOnly ? {revision, syncOnly} : {revision, verifyOnly});
+        const deadline = Date.now() + 120000;
+        while (['queued', 'sending', 'syncing'].includes(data.state) && Date.now() < deadline) {
+          progressState.textContent = data.message;
+          await new Promise(resolve => setTimeout(resolve, 1500));
+          data = await request(path);
+        }
+        results.push({...data, id: row.id});
+        if (data.state === 'sent') {
+          rows = rows.filter(order => order.id !== row.id);
+          item.remove();
+          continue;
+        }
+        row.review = {...row.review, shippingState: data.state, shippingNote: data.message, revision: data.revision || row.review.revision};
+        if (data.state === 'changed') row.review = {...row.review, status: 'hold', canReview: canAnalyze, canInspectPhotos: canAnalyze};
+      } catch (error) {
+        const confirmedError = [400, 403, 404, 405, 409].includes(error.status);
+        const state = syncOnly ? 'sync_pending' : confirmedError ? 'changed' : 'uncertain';
+        results.push({id: row.id, state, message: error.message});
+        row.review = {...row.review, shippingState: state, shippingNote: error.message};
+        if (confirmedError) row.review = {...row.review, status: 'hold', canReview: false, canInspectPhotos: false};
       }
-      if (data.state === 'sent') {
-        rows = rows.filter(order => order.id !== row.id);
-        item.remove();
-        done++;
-        continue;
-      }
-      row.review = {...row.review, shippingState: data.state, shippingNote: data.message, revision: data.revision || row.review.revision};
-      if (data.state === 'sync_pending') pendingSync++;
-      if (data.state === 'changed') row.review = {...row.review, status: 'hold', canReview: canAnalyze, canInspectPhotos: canAnalyze};
-    } catch (error) {
-      const confirmedError = [400, 403, 404, 405, 409].includes(error.status);
-      if (syncOnly) pendingSync++;
-      row.review = {...row.review, shippingState: syncOnly ? 'sync_pending' : confirmedError ? 'changed' : 'uncertain', shippingNote: error.message};
-      if (confirmedError) row.review = {...row.review, status: 'hold', canReview: false, canInspectPhotos: false};
+      updateRow(item, row);
     }
-    updateRow(item, row);
+  } finally {
+    if (progressDialog.open) progressDialog.close();
+    setBusy(false);
   }
-  if (done < batch.length) filter = 'all';
+  if (results.some(result => result.state !== 'sent')) filter = 'all';
   filterRows();
-  setBusy(false);
-  const remaining = batch.length - done - pendingSync;
-  status.textContent = '출고대기 전환 ' + done + '건' +
-    (pendingSync ? ' · 소싱라이프 연동 확인 ' + pendingSync + '건' : '') +
-    (remaining ? ' · 목록에서 확인 ' + remaining + '건' : '');
-  status.tabIndex = -1;
-  status.focus();
+  showShippingOutcome(results, {verifyOnly, syncOnly});
 }

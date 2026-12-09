@@ -52,5 +52,21 @@
     <button class="primary" id="receiving-apply" type="button"></button>
   </div>
 </dialog>
+<dialog id="receiving-progress" class="receiving-shipping-dialog" aria-labelledby="receiving-progress-title" aria-describedby="receiving-progress-state">
+  <h2 id="receiving-progress-title" tabindex="-1" autofocus>출고대기로 전환 중</h2>
+  <div class="receiving-progress-order">
+    <span id="receiving-progress-order"></span>
+    <strong id="receiving-progress-count"></strong>
+  </div>
+  <progress aria-label="출고 처리 진행률"></progress>
+  <p id="receiving-progress-state" role="status"></p>
+</dialog>
+<dialog id="receiving-outcome" class="receiving-shipping-dialog" aria-labelledby="receiving-outcome-title">
+  <h2 id="receiving-outcome-title">출고 처리 결과</h2>
+  <ul id="receiving-outcome-orders"></ul>
+  <div class="receiving-dialog-actions">
+    <form method="dialog"><button class="primary" type="submit" autofocus>닫기</button></form>
+  </div>
+</dialog>
 {% endblock %}
 {% block scripts %}<script type="module" src="{% static 'receiving.js' %}"></script>{% endblock %}

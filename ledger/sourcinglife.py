@@ -171,5 +171,6 @@ def prepare_shipping(number, photo_url):
                 row = dispatch_order(client, number)
                 if row["od_status"] != TARGET_STATUS or photo_identity(row.get("product_photo_link")) != planned_photo:
                     raise DataError("소싱라이프에서 실사 링크와 출고준비 상태를 확인하지 못했습니다.")
+            return row["od_status"]
     except (KeyError, ValueError, httpx.HTTPError):
         raise DataError("소싱라이프 연동 응답을 확인하지 못했습니다.") from None

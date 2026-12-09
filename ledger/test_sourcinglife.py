@@ -113,8 +113,8 @@ class SourcingLifeTests(SimpleTestCase):
             patch.dict(os.environ, SOURCINGLIFE_ADMIN_ID="test", SOURCINGLIFE_ADMIN_PASSWORD="test"),
             patch("ledger.sourcinglife.httpx.Client", side_effect=mock_client),
         ):
-            prepare_shipping(number, photo)
-            prepare_shipping(number, photo)
+            self.assertEqual(prepare_shipping(number, photo), "출고준비")
+            self.assertEqual(prepare_shipping(number, photo), "출고준비")
             status = "출고완료"
-            prepare_shipping(number, photo)
+            self.assertEqual(prepare_shipping(number, photo), "출고완료")
             self.assertEqual(actions, ["photo", "status"])
