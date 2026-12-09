@@ -81,6 +81,7 @@
 .receiving-verdict p, .receiving-verdict small { margin: 5px 0 0; color: var(--color-muted); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .receiving-verdict small { display: block; font-size: 12px; }
 .receiving-recheck { margin-top: 6px; min-height: 36px; }
+.receiving-force { margin-top: 6px; min-height: 44px; }
 .receiving-orders > li > details { grid-column: 1 / -1; min-width: 0; }
 .receiving-orders > li > details > summary {
   position: absolute; inset: 15px var(--panel-gutter) auto auto; min-height: 36px; align-content: center;

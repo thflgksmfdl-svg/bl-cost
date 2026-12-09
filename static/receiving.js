@@ -18,10 +18,12 @@ const time = new Intl.DateTimeFormat('ko-KR', {timeZone: 'Asia/Seoul', month: 'n
 const selected = new Set();
 let rows = [];
 let canAnalyze = false;
+let canForce = false;
 let busy = false;
 let filter = 'all';
 let photoRun = 0;
 let confirming = [];
+let forceApproval = false;
 
 const el = (name, text) => {
   const node = document.createElement(name);
@@ -289,7 +291,7 @@ function reviewSummary(row) {
   const reason = data.shippingNote || ({
     normal: '수량 일치 · 옵션 실물 및 원산지 확인',
     missing: '중판 실사보기 버튼 없음',
-    pending: '실사 등록됨',
+    pending: '실사가 등록됐고 검수 결과는 아직 저장되지 않았습니다.',
     checking: '',
     unknown: '사진·메모에서 등록 여부를 확인해 주세요.',
   }[kind] ?? data.reason);
@@ -312,6 +314,15 @@ function reviewSummary(row) {
     recheck.className = 'receiving-recheck';
     recheck.addEventListener('click', () => approveOrders([row], true));
     verdict.append(recheck);
+  } else if (canForce && row.orderVersion && data.status !== 'normal' && !['queued', 'sending', 'sent'].includes(data.shippingState)) {
+    const force = el('button', '강제 출고대기');
+    force.type = 'button';
+    force.disabled = busy;
+    force.className = 'receiving-force';
+    force.setAttribute('aria-label', row.id + ' 강제 출고대기');
+    force.setAttribute('aria-haspopup', 'dialog');
+    force.addEventListener('click', () => showApproval([row], true));
+    verdict.append(force);
   }
   summary.append(metrics, verdict);
   return summary;
@@ -465,7 +476,7 @@ async function checkUploads(run) {
 function setBusy(value) {
   busy = value;
   load.disabled = value;
-  for (const input of orders.querySelectorAll('input[type=checkbox], .receiving-recheck')) input.disabled = value;
+  for (const input of orders.querySelectorAll('input[type=checkbox], .receiving-recheck, .receiving-force')) input.disabled = value;
   updateOverview();
 }
 
@@ -489,6 +500,7 @@ load.addEventListener('click', async () => {
     selected.clear();
     rows = data.orders.map(row => ({...row, photoStatus: row.review.evidence ? 'available' : 'checking'}));
     canAnalyze = data.photoReviewAvailable;
+    canForce = data.forceShippingAvailable;
     filter = 'all';
     search.value = '';
     document.querySelector('#receiving-search-tools').hidden = !rows.length;
@@ -531,11 +543,13 @@ assess.addEventListener('click', async () => {
   status.textContent = saved + '건 검수 결과를 저장했습니다.' + (saved < batch.length ? ' 완료하지 못한 주문은 목록에서 확인해 주세요.' : '');
 });
 
-approve.addEventListener('click', () => {
-  if (busy) return;
-  confirming = chosen('approve');
-  if (!confirming.length) return;
-  document.querySelector('#receiving-confirm-description').textContent =
+function showApproval(batch, force = false) {
+  if (busy || !batch.length) return;
+  confirming = batch;
+  forceApproval = force;
+  document.querySelector('#receiving-confirm-title').textContent = force ? '강제 출고대기 확인' : '출고대기로 넘길 주문';
+  document.querySelector('#receiving-confirm-description').textContent = force ?
+    '아래 주문을 담당자 판단으로 중판 출고대기로 넘깁니다.' :
     '아래 ' + confirming.length + '건을 중판에서 출고대기로 넘깁니다. 전환을 확인한 주문은 목록에서 빠집니다.';
   document.querySelector('#receiving-confirm-orders').replaceChildren(...confirming.map(row => {
     const item = el('li');
@@ -543,18 +557,20 @@ approve.addEventListener('click', () => {
       el('b', quantity(row.review.receiptQuantity, row.review.unit)));
     return item;
   }));
-  apply.textContent = confirming.length + '건 출고대기로 넘기기';
+  apply.textContent = force ? '강제 출고대기로 넘기기' : confirming.length + '건 출고대기로 넘기기';
   approval.showModal();
-});
+}
+
+approve.addEventListener('click', () => showApproval(chosen('approve')));
 
 apply.addEventListener('click', () => {
   const batch = confirming;
   confirming = [];
   approval.close();
-  void approveOrders(batch);
+  void approveOrders(batch, false, forceApproval);
 });
 
-async function approveOrders(batch, verifyOnly = false) {
+async function approveOrders(batch, verifyOnly = false, force = false) {
   if (busy || !batch.length) return;
   setBusy(true);
   let done = 0;
@@ -564,7 +580,8 @@ async function approveOrders(batch, verifyOnly = false) {
     selected.delete(row.id);
     try {
       const path = '/receiving/api/orders/' + row.id + '/approve/';
-      let data = await request(path, 'POST', {revision: row.review.revision, verifyOnly});
+      const revision = verifyOnly ? (await request(path)).revision : force ? row.orderVersion : row.review.revision;
+      let data = await request(path, 'POST', force ? {revision, force: true} : {revision, verifyOnly});
       const deadline = Date.now() + 120000;
       while (['queued', 'sending'].includes(data.state) && Date.now() < deadline) {
         status.textContent = data.message;
@@ -577,7 +594,7 @@ async function approveOrders(batch, verifyOnly = false) {
         done++;
         continue;
       }
-      row.review = {...row.review, shippingState: data.state, shippingNote: data.message};
+      row.review = {...row.review, shippingState: data.state, shippingNote: data.message, revision: data.revision || row.review.revision};
       if (data.state === 'changed') row.review = {...row.review, status: 'hold', canReview: canAnalyze, canInspectPhotos: canAnalyze};
     } catch (error) {
       const confirmedError = [400, 403, 404, 405, 409].includes(error.status);

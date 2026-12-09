@@ -15,9 +15,9 @@ ROUTINE_REQUESTS = {
     "condition": (r"(?:파손|오염|상품상태)(?:여부)?(?:확인|검수)|有无赃物|"
                   r"(?:确认|检查|查看)?(?:有无|是否有)?(?:破损|脏污|污渍|划伤|异物|脏物)"),
 }
-SORTING_MEMO = (r"按(?:颜色(?:[和及与]?(?:规格|尺寸))?|规格|尺寸)(?:需要|需)?分[类類](?:[并后再]?详细检查)?|"
+SORTING_MEMO = (r"按(?:颜色(?:[和及与]?(?:规格|尺寸|尺码))?|规格|尺寸|尺码)(?:需要|需)?分[类類](?:[并后再]?详细检查)?|"
                 r"(?:색상(?:과|및)?(?:규격|사이즈)?|규격|사이즈)별로?분류(?:(?:와|및|후)?상세(?:검사|검수))?(?:요청)?")
-SAMPLE_INSPECTION_MEMO = (r"(?:拿出|取出|抽出)[1-9][0-9]*(?:个|件|套)[并后再]?详细检查|"
+SAMPLE_INSPECTION_MEMO = (r"(?:每个)?(?:拿出|取出|抽出)[1-9][0-9]*(?:个|件|套)[并后再]?详细检查|"
                           r"(?:샘플)?[1-9][0-9]*(?:개|세트)(?:꺼내|뽑아)(?:서)?상세(?:검사|검수)(?:요청)?")
 
 
@@ -85,7 +85,7 @@ def initial_review(order, products=None, photo_count=None):
                 source_reason = "화물이나 구매 주문이 여러 개입니다. 수량 배분을 확인해야 합니다."
             elif not photo_count:
                 source_reason = "내용물을 확인할 입고 실사가 없습니다."
-            elif photo_count > 12 or len(products) > 8:
+            elif photo_count > 24 or len(products) > 8:
                 source_reason = "입고 실사나 옵션이 많아 사람이 확인해야 합니다."
 
     reason = memo_reason or source_reason
@@ -235,7 +235,10 @@ def analyze_photos(products, photos, memo_checks=()):
         'Use only numbered warehouse images as evidence. Reference photos show the expected options. '
         'Set visible only when the actual option is identifiable. Use a quantity only when units and the full scope are known '
         'from a clear warehouse count tag or all units in view. A package, seller SKU label, expected quantity or a partial '
-        'view is not a count. Avoid doubling units across angles. Never convert cartons, sets or pairs to individual items '
+        'view is not a count. Match options by the visible product color and size label (2XL = XXL, 3XL = XXXL). '
+        'Add warehouse count tags across boxes only if they represent separate groups for the same option. '
+        'Do not add duplicate views or treat the number of boxes as the item quantity. '
+        'Never convert cartons, sets or pairs to individual items '
         'unless the order unit is clear. Copy the expected unit string only if it matches the unit actually observed. '
         'If scope, count or unit is unclear set quantity to null and '
         'complete to false. Use total only for the whole shipment. Transcribe origin on the item or its packaging. '

@@ -226,11 +226,12 @@ def chrome_token():
 
 def shipping_status(inspection):
     now = timezone.now()
+    state, message = inspection.shipping_state, inspection.shipping_note
     if inspection.shipping_state == "queued" and inspection.updated_at < now - CHROME_WAIT:
-        return {"state": "failed", "message": "중판 Chrome이 승인 요청을 받지 못했습니다. 연결을 확인해 주세요."}
-    if inspection.shipping_state == "sending" and inspection.updated_at < now - CHROME_LEASE:
-        return {"state": "uncertain", "message": "중판에서 전환 결과를 다시 확인해 주세요."}
-    return {"state": inspection.shipping_state, "message": inspection.shipping_note}
+        state, message = "failed", "중판 Chrome이 승인 요청을 받지 못했습니다. 연결을 확인해 주세요."
+    elif inspection.shipping_state == "sending" and inspection.updated_at < now - CHROME_LEASE:
+        state, message = "uncertain", "중판에서 전환 결과를 다시 확인해 주세요."
+    return {"state": state, "message": message, "revision": inspection.evidence_version}
 
 
 def public_review(inspection, version, evidence_version=None):
@@ -242,6 +243,8 @@ def public_review(inspection, version, evidence_version=None):
     record = {**inspection.result, "reviewedAt": inspection.reviewed_at.isoformat(),
               "revision": inspection.evidence_version, "shippingState": shipping["state"],
               "shippingNote": shipping["message"]}
+    if record.pop("shippingOverride", False) and record.get("evidence") is None:
+        record["reviewedAt"] = None
     if inspection.shipping_state == "changed":
         record.update(status="hold", reason=inspection.shipping_note, canReview=True, canInspectPhotos=True)
     elif inspection.shipping_state == "sent":
@@ -284,9 +287,12 @@ def load_orders():
         orders = scoped_orders(upstream)
     counts = Counter(row["recipient"] for row in orders if row["recipient"])
     saved = ReceivingInspection.objects.in_bulk(row["id"] for row in orders)
-    return [{"id": row["id"], "recipient": row["recipient"], "url": row["url"], "sameName": counts[row["recipient"]],
-             "review": current_review(initial_review(row), saved.get(row["id"]), order_version(row))}
-            for row in orders]
+    result = []
+    for row in orders:
+        version = order_version(row)
+        result.append({"id": row["id"], "recipient": row["recipient"], "url": row["url"], "sameName": counts[row["recipient"]],
+                       "orderVersion": version, "review": current_review(initial_review(row), saved.get(row["id"]), version)})
+    return result
 
 
 def photo_state(upstream, row):
@@ -425,15 +431,19 @@ def record_direct_review(details, evidence):
 
     by_option = {}
     for row in incoming:
-        option = row.get("option") if isinstance(row, dict) else None
-        quantity = row.get("quantity") if isinstance(row, dict) else None
-        photo = row.get("photo") if isinstance(row, dict) else None
+        if not isinstance(row, dict):
+            raise DataError("옵션별 수량과 실사 번호를 확인해 주세요.")
+        option, quantity, photo = row.get("option"), row.get("quantity"), row.get("photo")
+        proof = photo if isinstance(photo, list) else [photo]
         if (not isinstance(option, str) or option not in names or option in by_option
                 or type(quantity) is not int or not 0 <= quantity <= 10**12
-                or type(photo) is not int or not 1 <= photo <= len(photos)):
+                or not 1 <= len(proof) <= len(photos) or any(type(n) is not int or not 1 <= n <= len(photos) for n in proof)):
             raise DataError("옵션별 수량과 실사 번호를 확인해 주세요.")
-        by_option[option] = {"quantity": quantity, "unit": unit, "complete": True, "quantityPhotos": [photo],
-                             "visible": quantity > 0, "photos": [photo]}
+        visible = row.get("visible", quantity > 0)
+        if type(visible) is not bool or (visible and not quantity):
+            raise DataError("옵션별 실물 확인 상태를 확인해 주세요.")
+        by_option[option] = {"quantity": quantity, "unit": unit, "complete": True, "quantityPhotos": proof,
+                             "visible": visible, "photos": proof}
     origin_photo = evidence.get("originPhoto")
     if origin_photo is not None and (type(origin_photo) is not int or not 1 <= origin_photo <= len(photos)):
         raise DataError("원산지 표기를 확인한 실사 번호를 확인해 주세요.")
@@ -468,10 +478,12 @@ def check_jungpan_shipping(number, inspection=None, *, retry_when_received=False
                     return {"state": "changed", "message": "중판 입고 목록이 바뀌었습니다. 주문 상태를 확인해 주세요."}
                 row = rows[0]
                 current = order_details(upstream, row)
-                options = current["purchaseOptions"] or (current["jungpanOptions"] if inspection.result.get("source") == "direct" else [])
-                if current["_evidence"] != inspection.evidence_version or not current["review"]["canReview"] or not options:
-                    return {"state": "changed", "message": "검수 이후 주문·실사·메모가 바뀌었습니다. 다시 검수해 주세요."}
-                return {"state": "ready", "seq": row["seq"]}
+                if current["_evidence"] == inspection.evidence_version:
+                    if inspection.result.get("shippingOverride") is True or (
+                            current["review"]["canReview"] and (current["purchaseOptions"]
+                            or (inspection.result.get("source") == "direct" and current["jungpanOptions"]))):
+                        return {"state": "ready", "seq": row["seq"]}
+                return {"state": "changed", "message": "승인 이후 주문·실사·메모가 바뀌었습니다. 다시 확인해 주세요."}
     except DataError as error:
         if inspection:
             return {"state": "failed", "message": str(error)}
@@ -539,7 +551,8 @@ def orders_api(request, number=None):
         return JsonResponse({"error": "중판 주문번호 12자리를 확인해 주세요."}, status=400)
     try:
         result = load_order(number) if number else {
-            "orders": load_orders(), "photoReviewAvailable": vision_available() and bool(purchase_credentials())}
+            "orders": load_orders(), "photoReviewAvailable": vision_available() and bool(purchase_credentials()),
+            "forceShippingAvailable": bool(chrome_token())}
     except DataError as error:
         return JsonResponse({"error": str(error)}, status=502)
     if result is None:
@@ -663,27 +676,50 @@ def approve_api(request, number):
         body = json.loads(request.body)
         revision = body["revision"]
         verify_only = body.get("verifyOnly", False)
+        force = body.get("force", False)
     except (ValueError, KeyError, TypeError, AttributeError):
-        revision = None
-        verify_only = False
-    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision) or type(verify_only) is not bool:
+        revision, verify_only, force = None, False, False
+    if (not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision)
+            or type(verify_only) is not bool or type(force) is not bool or (force and verify_only)):
         return JsonResponse({"error": "다시 검수한 후 승인해 주세요."}, status=400)
+    if force:
+        if not chrome_token():
+            return JsonResponse({"error": "중판 Chrome 연결을 먼저 설정해 주세요."}, status=503)
+        try:
+            current = load_order(number)
+        except DataError as error:
+            return JsonResponse({"error": str(error)}, status=502)
+        if not current or current["_order"] != revision:
+            return JsonResponse({"error": "입고 주문이 바뀌었습니다. 목록을 다시 조회해 주세요."}, status=409)
     with transaction.atomic():
-        inspection = ReceivingInspection.objects.select_for_update().filter(order_id=number).first()
-        if not inspection or inspection.evidence_version != revision:
-            return JsonResponse({"error": "검수 결과가 바뀌었습니다. 목록을 다시 조회해 주세요."}, status=409)
+        saved = ReceivingInspection.objects.select_for_update()
+        if force:
+            inspection, _ = saved.get_or_create(order_id=number, defaults={
+                "order_version": current["_order"], "evidence_version": current["_evidence"], "result": current["review"],
+            })
+        else:
+            inspection = saved.filter(order_id=number).first()
+            if not inspection or inspection.evidence_version != revision:
+                return JsonResponse({"error": "검수 결과가 바뀌었습니다. 목록을 다시 조회해 주세요."}, status=409)
         status = shipping_status(inspection)
         state = status["state"]
-        if state in {"sent", "queued", "sending"}:
+        if state in {"sent", "queued", "sending"} or (force and state == "uncertain"):
             return JsonResponse(status)
-        check_only = verify_only or state in {"sending", "uncertain"}
-        if not check_only and (state == "changed" or inspection.result.get("status") != "normal"):
+        check_only = verify_only or state == "uncertain"
+        if not (check_only or force) and (state == "changed" or inspection.result.get("status") != "normal"):
             return JsonResponse({"error": "최신 검수 판정이 정상인 주문만 승인할 수 있습니다."}, status=409)
         if not check_only and not chrome_token():
             return JsonResponse({"error": "중판 Chrome 연결을 먼저 설정해 주세요."}, status=503)
+        if force:
+            if (inspection.order_version, inspection.evidence_version) != (current["_order"], current["_evidence"]):
+                inspection.order_version, inspection.evidence_version = current["_order"], current["_evidence"]
+                inspection.result = current["review"].copy()
+            inspection.result["shippingOverride"] = True
+        elif not check_only:
+            inspection.result.pop("shippingOverride", None)
         inspection.shipping_state = "sending" if check_only else "queued"
         inspection.shipping_note = "중판 상태를 확인하고 있습니다." if check_only else "중판 Chrome에서 처리할 승인 요청을 기다리고 있습니다."
-        inspection.save(update_fields=("shipping_state", "shipping_note", "updated_at"))
+        inspection.save(update_fields=("shipping_state", "shipping_note", "updated_at", "order_version", "evidence_version", "result"))
 
     if not check_only:
         return JsonResponse(shipping_status(inspection), status=202)

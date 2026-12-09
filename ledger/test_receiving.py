@@ -270,6 +270,39 @@ class ReceivingTests(TestCase):
         record_direct_review(details, {**direct, "originPhoto": 2})
         self.assertEqual((details["review"]["status"], details["review"]["receiptQuantity"]), ("normal", 20))
 
+    def test_sizes_and_sampling_memos_allow_review_of_larger_photo_sets(self):
+        products = [{"quantity": "18"}]
+        for note, count in (("数量检查 按颜色 尺码 需要分类 详细检查", 17),
+                            ("数量检查 按颜色 需要分类 每个拿出5个 详细检查", 14)):
+            with self.subTest(note=note):
+                review = initial_review({"orderQuantity": 18, "adminMemo": note}, products, photo_count=count)
+                self.assertEqual((review["status"], review["canInspectPhotos"], review["memoReference"]),
+                                 ("pending", True, True))
+
+    def test_direct_review_keeps_separate_count_photos_and_visibility(self):
+        from .receiving import record_direct_review
+
+        details = {
+            "review": initial_review({"orderQuantity": 5}),
+            "products": [{"tracking": "TEST", "order1688": "9000000000000000003"}],
+            "purchaseOptions": [], "jungpanOptions": [{"option": "L", "quantity": 2}, {"option": "2XL", "quantity": 3}],
+            "shipments": {"TEST": {"photos": ["a", "b", "c", "d", "e"]}},
+        }
+        evidence = {"unit": "EA", "originPhoto": 5, "options": [
+            {"option": "L", "quantity": 1, "photo": 1, "visible": False},
+            {"option": "2XL", "quantity": 4, "photo": [2, 3, 4]},
+        ]}
+        record_direct_review(details, evidence)
+        result = details["review"]
+        self.assertEqual((result["status"], result["quantityStatus"], result["receiptQuantity"]), ("hold", "different", 5))
+        self.assertEqual(result["optionChecks"], [
+            {"receivedQuantity": 1, "visible": False, "photos": [1]},
+            {"receivedQuantity": 4, "visible": True, "photos": [2, 3, 4]},
+        ])
+        evidence["options"][1]["photo"] = [2, 6]
+        with self.assertRaises(DataError):
+            record_direct_review(details, evidence)
+
     def test_existing_direct_memo_hold_uses_its_verified_option_counts(self):
         from .models import ReceivingInspection
         from .receiving import current_review
@@ -351,6 +384,41 @@ class ReceivingTests(TestCase):
         self.assertIsNone(result["job"])
         check.refresh_from_db()
         self.assertEqual(check.shipping_state, "changed")
+
+    @patch.dict("os.environ", {"RECEIVING_ALLOWED_NETWORKS": "127.0.0.1/32", "RECEIVING_CHROME_TOKEN": "a" * 48})
+    def test_force_approval_requires_the_current_order_without_a_normal_review(self):
+        from .models import ReceivingInspection
+
+        revision, version = "a" * 64, "b" * 64
+        number = "209901010003"
+        row = {"id": number, "seq": "73"}
+        current = {"_order": version, "_evidence": revision, "review": initial_review({"orderQuantity": 5})}
+        current["review"].update(status="hold", canReview=False)
+        path = f"/receiving/api/orders/{number}/approve/"
+        worker = "/receiving/api/chrome/"
+        auth = {"HTTP_AUTHORIZATION": "Bearer " + "a" * 48, "content_type": "application/json"}
+        with patch("ledger.receiving.load_order", return_value=current), patch("ledger.receiving.Jungpan"), patch(
+                "ledger.receiving.scoped_orders", side_effect=[[], [row], [], [row]]), patch(
+                "ledger.receiving.order_details", side_effect=[{**current, "_evidence": "c" * 64}, current]):
+            self.assertEqual(self.client.post(path, {"revision": version}, content_type="application/json").status_code, 409)
+            self.assertEqual(self.client.post(path, {"revision": revision, "force": True},
+                                              content_type="application/json").status_code, 409)
+            force = {"revision": version, "force": True}
+            response = self.client.post(path, force, content_type="application/json")
+            self.assertEqual((response.status_code, response.json()["state"], response.json()["revision"]),
+                             (202, "queued", revision))
+            self.assertIsNone(self.client.post(worker, {"action": "claim", "id": number}, **auth).json()["job"])
+            self.assertEqual(self.client.get(path).json()["state"], "changed")
+            self.assertEqual(self.client.post(path, force, content_type="application/json").status_code, 202)
+            job = self.client.post(worker, {"action": "claim", "id": number}, **auth).json()["job"]
+            self.assertEqual((job["id"], job["seq"]), (number, "73"))
+            self.assertEqual(self.client.post(path, force, content_type="application/json").json()["state"], "sending")
+            inspection = ReceivingInspection.objects.get(pk=number)
+            self.assertEqual(inspection.result["status"], "hold")
+            ReceivingInspection.objects.filter(pk=number).update(shipping_state="uncertain")
+            response = self.client.post(path, force, content_type="application/json")
+            self.assertEqual(response.json()["state"], "uncertain")
+            self.assertEqual(ReceivingInspection.objects.get(pk=number).shipping_state, "uncertain")
 
     def test_photo_state_reports_missing_only_after_product_details_are_read(self):
         from .receiving import photo_state
