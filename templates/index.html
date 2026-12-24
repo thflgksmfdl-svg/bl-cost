@@ -123,7 +123,7 @@
   <div class="dialog-footer"><p class="help">조회 후 기존 청구규칙으로 계산합니다.</p><button id="manual-submit" class="primary" type="submit">중판 조회 후 추가</button></div>
 </form></dialog>
 <aside id="lookup-toast" class="lookup-toast" role="status" aria-live="polite" aria-atomic="true" hidden>
-  <img data-src="{{ app_root }}{% static 'bunny-working.svg' %}" width="80" height="88" alt="" aria-hidden="true">
+  {% include "lookup-bunny.svg" %}
   <div class="lookup-toast-copy"><strong>조회 요청을 보냈어요</strong><span id="lookup-toast-percent" hidden></span><p>잠시만 기다려 주세요. 진행 상황은 아래에 표시돼요.</p></div>
 </aside>
 <noscript><p class="container notice">고객 청구 화면을 사용하려면 JavaScript를 켜 주세요.</p></noscript>{% endblock %}

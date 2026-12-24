@@ -19,16 +19,14 @@ function showCopyToast(message=""){
 }
 function lookupToast(show,title="조회 요청을 보냈어요",detail="잠시만 기다려 주세요. 진행 상황은 아래에 표시돼요.",pending=false,percentage=null){
   clearTimeout(lookupToastTimer);
-  const toast=$("#lookup-toast"),image=toast.querySelector("img");
+  const toast=$("#lookup-toast");
   if(show){
     const host=$("#review-dialog").open?$("#review-dialog"):$("#manual-dialog").open?$("#manual-dialog"):document.body;
     if(toast.parentElement!==host)host.append(toast);
     const heading=toast.querySelector("strong"),message=toast.querySelector("p");
     if(heading.textContent!==title)heading.textContent=title;
     if(message.textContent!==detail)message.textContent=detail;
-    if(!image.hasAttribute("src"))image.src=image.dataset.src;
   }
-  else image.removeAttribute("src");
   toast.hidden=!show;toast.classList.toggle("is-processing",show&&pending);
   toast.classList.toggle("is-centered",show&&percentage!==null);
   const percent=$("#lookup-toast-percent");percent.hidden=!show||typeof percentage!=="number";
@@ -49,7 +47,7 @@ function lookupProgress(batch){
 function renderProgressToast(){
   if(state.mutating||state.lookingUp)return;
   if(state.openingBatch){
-    lookupToast(true,"저장된 BL을 불러오고 있어요","잠시만 기다려 주세요.",true,"");
+    lookupToast(true,`BL ${state.openingBatch.bl}`,"저장된 정산 내역을 불러오고 있어요.",true,"");
     return;
   }
   const {batch,group}=state,scope=group||batch?.id;
@@ -114,7 +112,7 @@ async function loadHistory(){
     const status=resolutionLabel(batch)||(batch.review_complete&&batch.summary?.held_completed?`정산 확인 완료 · 수동 확인 ${batch.summary.held_completed}건`:`${labels[batch.state]}${pending?` · 보류 ${pending}건`:""}`);
     button.type="button";
     button.disabled=state.mutating;
-    button.onclick=()=>loadBatch(batch.id,{leaveGroup:true,focus:true});
+    button.onclick=()=>loadBatch(batch.id,{leaveGroup:true,focusBl:batch.bl});
     button.append(node("span",batch.bl,"history-bl"),node("span",status,"history-status"));
     row.append(button);
     return row;
@@ -145,11 +143,11 @@ function schedule(){
     if(state.group===group)schedule();
   },3500);
 }
-async function loadBatch(id,{leaveGroup=false,focus=false}={}){
-  if(state.lookingUp||state.mutating||(state.openingBatch&&!focus))return;
+async function loadBatch(id,{leaveGroup=false,focusBl=""}={}){
+  if(state.lookingUp||state.mutating||(state.openingBatch&&!focusBl))return;
   const request=++state.detailRequest;
-  if(focus){
-    state.openingBatch=request;
+  if(focusBl){
+    state.openingBatch={request,bl:focusBl};
     $("#lookup-help").textContent="";
     renderProgressToast();
   }
@@ -158,11 +156,11 @@ async function loadBatch(id,{leaveGroup=false,focus=false}={}){
     if(request!==state.detailRequest||state.mutating)return;
     if(leaveGroup){state.group=null;promptedExchangeMonths.clear();}
     state.batch=batch;syncUrl();renderGroup();render();schedule();
-    if(focus)$("#batch-bl").focus();
+    if(focusBl)$("#batch-bl").focus();
     promptForExchange();
   }catch(e){if(request===state.detailRequest)$("#lookup-help").textContent=e.message;}
   finally{
-    if(state.openingBatch===request){
+    if(state.openingBatch?.request===request){
       state.openingBatch=null;
       if(!state.mutating&&!state.lookingUp){
         lookupToast(false);
@@ -228,14 +226,14 @@ function renderGroup(){
   exchange.onclick=()=>openExchange(exchangeNeeded[0]?.exchange_month);
   const nextBatch=ready.find(batch=>batch.summary?.pending)||ready.find(batch=>batch.id!==state.batch?.id)||ready[0];
   next.hidden=!excluded||!nextBatch||!!group.collision;next.disabled=state.mutating;
-  next.onclick=()=>{if(nextBatch)loadBatch(nextBatch.id,{focus:true});};
+  next.onclick=()=>{if(nextBatch)loadBatch(nextBatch.id,{focusBl:nextBatch.bl});};
   rows.replaceChildren();
   for(const b of group.batches){
     const row=node("tr"),bl=node("th"),button=node("button",b.bl,"text-button"),status=node("td"),amount=node("td");
     bl.scope="row";button.type="button";button.dataset.batchId=b.id;button.disabled=state.mutating;
     button.setAttribute("aria-label",`BL ${b.bl} 정산 내역 보기`);
     if(state.batch?.id===b.id){row.dataset.selected="";button.setAttribute("aria-current","true");}
-    button.onclick=()=>loadBatch(b.id,{focus:true});bl.append(button);
+    button.onclick=()=>loadBatch(b.id,{focusBl:b.bl});bl.append(button);
     const skipped=excludedBatch(b);
     const resolved=resolutionLabel(b);
     const statusLabel=resolved||(b.exchange_month?`${b.exchange_month} 환율 입력 필요`:skipped?`${b.collected_at||b.state==="saved"?"정산 확인 필요":"조회 실패"} · 청구 제외`:b.settled?(group.previouslySettled.has(b.id)?"이미 정산됨":"정산 완료"):b.state==="review"?(b.summary?.pending?"추가 비용 결정":"조회 완료"):labels[b.state]);

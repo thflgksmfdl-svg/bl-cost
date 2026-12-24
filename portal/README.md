@@ -10,4 +10,4 @@
 - API와 정적 파일은 `/bl-cost/api/`, `/bl-cost/static/` 경로로 Render에 연결합니다. Django는 지정한 Netlify 출처의 CSRF 요청만 추가 허용합니다.
 - `/bl-cost/work-check/`와 `/bl-cost/dashboard/`도 같은 준비 화면에서 서버를 기다린 뒤 각각의 보고서를 엽니다. 보고서 API는 기존 API 프록시를 사용합니다.
 - 기존 Render 주소도 계속 사용할 수 있으며 DB와 공유시트는 같은 것을 사용합니다. 정산 화면은 기존 한국어 UI입니다.
-- 준비 화면의 토끼 모션은 `bl-cost/bunny-working.svg`, 공통 파비콘은 `bl-cost/favicon.svg`를 사용합니다. 정산 앱은 같은 디자인의 `static/` 에셋을 사용하며 동작 줄이기 설정을 따릅니다.
+- 준비 화면의 토끼 모션은 `bl-cost/bunny-working.svg`, 공통 파비콘은 `bl-cost/favicon.svg`를 사용합니다. 정산 앱은 `templates/lookup-bunny.svg`를 팝업에 포함하며 동작 줄이기 설정을 따릅니다.

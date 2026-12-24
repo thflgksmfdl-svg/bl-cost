@@ -7,10 +7,9 @@ const source=fs.readFileSync(__dirname+'/../static/app.js','utf8');
 function setup(batch){
   const elements=new Map(),timers=[];
   const element=key=>{
-    if(!elements.has(key))elements.set(key,{hidden:true,textContent:'',dataset:{src:'/static/bunny-working.svg'},attributes:{},
+    if(!elements.has(key))elements.set(key,{hidden:true,textContent:'',dataset:{},attributes:{},
       classList:{toggle(){}},addEventListener(){},append(){},replaceChildren(){},
       querySelector:child=>element(key+' '+child),getAttribute(name){return this.attributes[name]??null;},
-      hasAttribute(name){return name==='src'?!!this.src:name in this.attributes;},
       setAttribute(name,value){this.attributes[name]=value;},removeAttribute(name){delete this[name];delete this.attributes[name];}});
     return elements.get(key);
   };
@@ -117,13 +116,13 @@ test('no-charge collections do not claim that billing rows were written',()=>{
   assert.equal(r.element('#sheet-receipt').hidden,true);
 });
 
-test('rabbit motion exists only while its notification is visible',()=>{
-  const r=setup(saved()),img=r.element('#lookup-toast img');
-  r.run('lookupToast(true)');assert.equal(img.src,'/static/bunny-working.svg');
-  r.timers.at(-1)();assert.equal(r.element('#lookup-toast').hidden,true);assert.equal(img.src,undefined);
+test('temporary notifications dismiss automatically and pending notifications stay visible',()=>{
+  const r=setup(saved()),toast=r.element('#lookup-toast');
+  r.run('lookupToast(true)');assert.equal(toast.hidden,false);
+  r.timers.at(-1)();assert.equal(toast.hidden,true);
   r.run('lookupToast(true,"저장 중","검산 중",true)');
   assert.equal(r.element('#lookup-toast').hidden,false);assert.equal(r.timers.length,1);
-  r.run('lookupToast(false)');assert.equal(img.src,undefined);
+  r.run('lookupToast(false)');assert.equal(toast.hidden,true);
 });
 
 test('opening a saved BL keeps the loading popup visible until the latest request finishes',async()=>{
@@ -133,22 +132,24 @@ test('opening a saved BL keeps the loading popup visible until the latest reques
     const detailRequests=new Map();
     api=url=>new Promise((resolve,reject)=>detailRequests.set(url,{resolve,reject}));`);
 
-  const first=r.run('loadBatch("first",{leaveGroup:true,focus:true})');
+  const first=r.run('loadBatch("first",{leaveGroup:true,focusBl:"168812219101"})');
   assert.equal(toast.hidden,false);
-  assert.equal(r.element('#lookup-toast strong').textContent,'저장된 BL을 불러오고 있어요');
+  assert.equal(r.element('#lookup-toast strong').textContent,'BL 168812219101');
+  assert.match(r.element('#lookup-toast p').textContent,/불러오고 있어요/);
   await r.run('loadBatch("previous")');
   assert.equal(r.run('detailRequests.size'),1);
 
-  const latest=r.run('loadBatch("latest",{leaveGroup:true,focus:true})');
+  const latest=r.run('loadBatch("latest",{leaveGroup:true,focusBl:"168812914313"})');
   r.run(`detailRequests.get('/api/batches/first/').resolve({id:'first'});`);
   await first;
   assert.equal(toast.hidden,false);
+  assert.equal(r.element('#lookup-toast strong').textContent,'BL 168812914313');
   r.run(`detailRequests.get('/api/batches/latest/').resolve(${JSON.stringify({...saved(),id:'latest',bl:'168812914313'})});`);
   await latest;
   assert.equal(r.element('#batch-bl').textContent,'BL 168812914313');
   assert.equal(toast.hidden,true);
 
-  const failed=r.run('loadBatch("failed",{leaveGroup:true,focus:true})');
+  const failed=r.run('loadBatch("failed",{leaveGroup:true,focusBl:"168819714162"})');
   assert.equal(toast.hidden,false);
   r.run(`detailRequests.get('/api/batches/failed/').reject(new Error('BL 내역을 불러오지 못했습니다.'));`);
   await failed;
