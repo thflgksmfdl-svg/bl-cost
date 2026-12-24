@@ -411,7 +411,7 @@ def summarize(orders, rules):
             "calculation_ready": all(c["ready"] for c in calcs)}
 
 
-def invoice_message(order, rules, *, order_reference=None):
+def invoice_message(order, rules, *, order_reference=None, legacy=False):
     if order.get("billing_hold"):
         return ""
     c = calculate(order,rules)
@@ -421,23 +421,24 @@ def invoice_message(order, rules, *, order_reference=None):
     charge_hours=decimal(c["total_charge_hours"])
     if order_reference is None:
         order_reference = f"주문번호 {', '.join(order['shop_orders'])}"
-    lines = ["안녕하세요.", "", f"{order_reference} 추가 비용 안내드립니다.",
+    heading = "추가 비용 안내드립니다." if legacy else "청구 내역을 안내드립니다."
+    lines = ["안녕하세요.", "", f"{order_reference} {heading}",
         f"- {order['mode']} / 총 작업시간 {q(c['actual_hours'])}시간 / 무료시간 {q(c['free_hours'])}시간 / 청구시간 {q(charge_hours)}시간"]
     if decimal(c["box_charge"]):
         lines.append(f"- 박스 초과 사용 청구: {decimal(c['box_charge']):,.0f}원")
     if decimal(c["cbm_charge"]):
         lines.append(f"- CBM {q(order['cbm'])} / 초과 {q(max(Decimal(0),decimal(order['cbm'])-3))}CBM 청구: {decimal(c['cbm_charge']):,.0f}원 (VAT 포함)")
-    if decimal(order["extra_hours"]):
+    if legacy and decimal(order["extra_hours"]):
         lines.append(f"- 별도 추가 청구시간 {q(order['extra_hours'])}시간: {decimal(c['extra_time_charge']):,.0f}원")
-    if decimal(order["extra_amount"]):
+    if legacy and decimal(order["extra_amount"]):
         lines.append(f"- 별도 추가금액: {decimal(order['extra_amount']):,.0f}원")
     if order.get("manual_total") is not None and not order.get("waive_total"):
         difference = decimal(c["automatic_total"]) - decimal(c["total"])
         if difference > 0:
             lines.append(f"- 할인: {difference:,.0f}원 (VAT 포함)")
-        elif difference < 0:
+        elif legacy and difference < 0:
             lines.append(f"- 청구액 조정: +{-difference:,.0f}원 (VAT 포함)")
-    if order["reason"] and (decimal(order["extra_hours"]) or decimal(order["extra_amount"]) or order.get("manual_total") is not None or order.get("waive_work")):
+    if legacy and order["reason"] and (decimal(order["extra_hours"]) or decimal(order["extra_amount"]) or order.get("manual_total") is not None or order.get("waive_work")):
         lines.append(f"- 안내: {order['reason']}")
     if order.get("waive_work"):
         lines.append("- 기본 작업비 면제 적용")

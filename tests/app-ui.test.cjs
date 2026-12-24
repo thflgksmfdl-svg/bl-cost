@@ -46,7 +46,7 @@ test('review order number opens Jungpan and the 1688 button copies the raw ident
 test('customer invoice prefers confirmed SourcingLife numbers and keeps the 1688 fallback',async()=>{
   const order={id:'order',shop_orders:['3300000000000000001'],
     customer:'예시 고객',calculation:{total:'41250'},
-    message:'안녕하세요.\n\n1688 오더넘버 3300000000000000001 추가 비용 안내드립니다.\n- 최종 청구금액 41,250원'};
+    message:'안녕하세요.\n\n1688 오더넘버 3300000000000000001 청구 내역을 안내드립니다.\n- 최종 청구금액 41,250원'};
   const r=setup({...saved(),id:'batch',invoices:[order]});
   const clipboard=[],list=r.element('#invoices');
   list.replaceChildren=function(){this.children=[];};
@@ -124,6 +124,36 @@ test('rabbit motion exists only while its notification is visible',()=>{
   r.run('lookupToast(true,"저장 중","검산 중",true)');
   assert.equal(r.element('#lookup-toast').hidden,false);assert.equal(r.timers.length,1);
   r.run('lookupToast(false)');assert.equal(img.src,undefined);
+});
+
+test('opening a saved BL keeps the loading popup visible until the latest request finishes',async()=>{
+  const r=setup({...saved(),id:'previous'}),toast=r.element('#lookup-toast');
+  r.element('#batch-bl').focus=()=>{};
+  r.run(`globalThis.window={history:{replaceState(){}}};
+    const detailRequests=new Map();
+    api=url=>new Promise((resolve,reject)=>detailRequests.set(url,{resolve,reject}));`);
+
+  const first=r.run('loadBatch("first",{leaveGroup:true,focus:true})');
+  assert.equal(toast.hidden,false);
+  assert.equal(r.element('#lookup-toast strong').textContent,'저장된 BL을 불러오고 있어요');
+  await r.run('loadBatch("previous")');
+  assert.equal(r.run('detailRequests.size'),1);
+
+  const latest=r.run('loadBatch("latest",{leaveGroup:true,focus:true})');
+  r.run(`detailRequests.get('/api/batches/first/').resolve({id:'first'});`);
+  await first;
+  assert.equal(toast.hidden,false);
+  r.run(`detailRequests.get('/api/batches/latest/').resolve(${JSON.stringify({...saved(),id:'latest',bl:'168812914313'})});`);
+  await latest;
+  assert.equal(r.element('#batch-bl').textContent,'BL 168812914313');
+  assert.equal(toast.hidden,true);
+
+  const failed=r.run('loadBatch("failed",{leaveGroup:true,focus:true})');
+  assert.equal(toast.hidden,false);
+  r.run(`detailRequests.get('/api/batches/failed/').reject(new Error('BL 내역을 불러오지 못했습니다.'));`);
+  await failed;
+  assert.equal(toast.hidden,true);
+  assert.match(r.element('#lookup-help').textContent,/불러오지 못했습니다/);
 });
 
 test('lookup notification stays visible through collection, billing checks and sheet verification',()=>{

@@ -4,7 +4,7 @@ const appRoot = document.body.dataset.appRoot || "";
 const money = (v) => `${Number(v || 0).toLocaleString("ko-KR", {maximumFractionDigits:0})}원`;
 const qty = (v) => Number(v || 0).toLocaleString("ko-KR", {maximumFractionDigits:3});
 const labels={queued:"조회 대기",fetching:"중판 조회 중",review:"추가 비용 결정",approved:"시트 자동 반영 대기",saving:"시트 자동 반영 중",saved:"시트 자동 반영 완료",error:"처리 확인 필요"};
-const state={batch:null,group:null,detailRequest:0,status:{},timer:null,order:null,previewTimer:null,previewVersion:0,mutating:false,lookingUp:false};
+const state={batch:null,group:null,detailRequest:0,openingBatch:null,status:{},timer:null,order:null,previewTimer:null,previewVersion:0,mutating:false,lookingUp:false};
 const activeStates=["queued","fetching","approved","saving"];
 const promptedExchangeMonths=new Set();
 let activeExchangeMonth=null;
@@ -48,6 +48,10 @@ function lookupProgress(batch){
 }
 function renderProgressToast(){
   if(state.mutating||state.lookingUp)return;
+  if(state.openingBatch){
+    lookupToast(true,"저장된 BL을 불러오고 있어요","잠시만 기다려 주세요.",true,"");
+    return;
+  }
   const {batch,group}=state,scope=group||batch?.id;
   const batches=group?.batches||(batch?[batch]:[]);
   const active=batches.flatMap(b=>{
@@ -131,7 +135,7 @@ function schedule(){
   const pollBatch=batch&&(activeStates.includes(batch.state)||manualPending());
   if(!pollBatch&&!group?.batches.some(b=>activeStates.includes(b.state)))return;
   state.timer=setTimeout(async()=>{
-    if(state.mutating||state.lookingUp||$("#review-dialog").open||$("#manual-dialog").open||$("#exchange-dialog").open||$("#resolution-dialog").open){schedule();return;}
+    if(state.mutating||state.lookingUp||state.openingBatch||$("#review-dialog").open||$("#manual-dialog").open||$("#exchange-dialog").open||$("#resolution-dialog").open){schedule();return;}
     if(group){
       try{await refreshGroup(group);}catch(e){if(state.group===group)$("#lookup-help").textContent=e.message;}
     }
@@ -142,8 +146,13 @@ function schedule(){
   },3500);
 }
 async function loadBatch(id,{leaveGroup=false,focus=false}={}){
-  if(state.lookingUp||state.mutating)return;
+  if(state.lookingUp||state.mutating||(state.openingBatch&&!focus))return;
   const request=++state.detailRequest;
+  if(focus){
+    state.openingBatch=request;
+    $("#lookup-help").textContent="";
+    renderProgressToast();
+  }
   try{
     const batch=await api(`/api/batches/${id}/`);
     if(request!==state.detailRequest||state.mutating)return;
@@ -152,6 +161,15 @@ async function loadBatch(id,{leaveGroup=false,focus=false}={}){
     if(focus)$("#batch-bl").focus();
     promptForExchange();
   }catch(e){if(request===state.detailRequest)$("#lookup-help").textContent=e.message;}
+  finally{
+    if(state.openingBatch===request){
+      state.openingBatch=null;
+      if(!state.mutating&&!state.lookingUp){
+        lookupToast(false);
+        renderProgressToast();
+      }
+    }
+  }
 }
 function groupUrl(bls){const query=new URLSearchParams();for(const bl of bls)query.append("bl",bl);return `/api/bulk-lookups/?${query}`;}
 async function refreshGroup(group){
@@ -545,7 +563,7 @@ $("#lookup-form").onsubmit=async e=>{
   const bls=$("#bl").value.split(/\r?\n/).map(line=>line.trim()).filter(Boolean);
   if(!bls.length){help.textContent="조회할 BL 번호를 입력해 주세요.";return;}
   if(bls.length>30){help.textContent="BL은 한 번에 최대 30줄까지 입력할 수 있습니다.";return;}
-  clearTimeout(state.timer);promptedExchangeMonths.clear();++state.detailRequest;state.lookingUp=true;progressToast=null;busy(button,true);
+  clearTimeout(state.timer);promptedExchangeMonths.clear();++state.detailRequest;state.openingBatch=null;state.lookingUp=true;progressToast=null;busy(button,true);
   lookupToast(true,"조회 요청을 보내고 있어요","잠시 후 중판 조회 진행 상황이 표시돼요.",true,"");
   help.textContent="중판 조회를 요청하고 있습니다.";
   try{

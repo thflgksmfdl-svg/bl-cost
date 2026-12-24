@@ -43,7 +43,7 @@ def cell(value):
     return {"userEnteredValue": {"stringValue": str(value)}}
 
 
-def build_rows(batch, include_zero=()):
+def build_rows(batch, include_zero=(), *, legacy_invoice_text=False):
     bills, approvals = [], []
     rules = batch.rules
     month = settlement_month(batch.bl, getattr(batch, "source", None))
@@ -71,7 +71,7 @@ def build_rows(batch, include_zero=()):
             o["mode"], decimal(o["amount"]), hours, decimal(c["free_hours"]), charged, supply, gross-supply, gross,
             boxes, decimal(rules["free_boxes"]), decimal(c["box_excess"]), decimal(c["box_excess"])*decimal(rules["box_cny"]),
             fx, decimal(c["box_charge"]), cbm, max(Decimal(0), cbm-3), decimal(c["cbm_charge"]), decimal(c["base"]),
-            "직접입력", total, total, "", "", invoice_message(o, rules), note])
+            "직접입력", total, total, "", "", invoice_message(o, rules, legacy=legacy_invoice_text), note])
         costs = rules["costs"]
         approvals.append([f"{batch.id}:{o['id']}", batch.bl, o["jungpan_order"], fx, decimal(rules["hourly"]), vat,
             decimal(rules["free_boxes"]), decimal(rules["box_cny"]), decimal(costs["hourly_cny"]), decimal(costs["opp_cny"]),
@@ -316,7 +316,7 @@ class Sheets:
         return next((m for m in data.get("developerMetadata", [])
                      if m.get("metadataKey") == "blcost_batch" and m.get("metadataValue") == key), None)
 
-    def prepare(self, batch):
+    def prepare(self, batch, *, legacy_invoice_text=False):
         meta = self.metadata()
         props = {s["properties"]["title"]: s["properties"] for s in meta["sheets"]}
         if BILL not in props:
@@ -390,7 +390,7 @@ class Sheets:
             starts[APPROVAL] = max(2,len(keys)+1)
         prepared = copy(batch)
         prepared.orders = orders
-        data = build_rows(prepared, clear_ids)
+        data = build_rows(prepared, clear_ids, legacy_invoice_text=legacy_invoice_text)
         order_ids = [r[0].split(":")[-1] for r in data[APPROVAL]]
         bill_rows, next_row, added = [], starts[BILL], []
         for oid in order_ids:
@@ -408,6 +408,8 @@ class Sheets:
                 "empty":not data[BILL] and not held,
                 "write_key": f"{batch.id}:{getattr(batch,'approved_at',None) or getattr(batch,'revision',0)}",
                 "data_hash": fingerprint({"rows":data,"held":held}), "sheet_id": settings.SHEET_ID, "create_approval": create_approval and bool(data[APPROVAL])}
+        if not legacy_invoice_text:
+            plan["invoice_message_version"] = 2
         if billing_holds := {order["id"]: order["billing_hold"] for order in orders if order.get("billing_hold")}:
             plan["billing_holds"] = billing_holds
         return plan
@@ -415,7 +417,7 @@ class Sheets:
     def save(self, batch):
         if self.marker(batch):
             return self.verify(batch)
-        plan = self.prepare(batch)
+        plan = self.prepare(batch, legacy_invoice_text="invoice_message_version" not in batch.sheet_plan)
         if plan != batch.sheet_plan:
             raise ReviewRequired("반영 요청 이후 시트 내용이나 행 위치가 바뀌었습니다. 최신 금액을 확인하고 다시 반영해 주세요.")
         if plan["empty"]:
@@ -464,28 +466,36 @@ class Sheets:
             return {"verified":True,"targets":batch.sheet_plan["targets"],"no_changes":True,"spreadsheet_id":settings.SHEET_ID}
         if not self.marker(batch):
             raise DataError("저장 완료 표식이 없습니다. 중복 입력하지 않고 확인을 중단했습니다.")
-        data = build_rows(batch, batch.sheet_plan.get("order_ids", ()))
+        order_ids = batch.sheet_plan.get("order_ids", ())
+        data = build_rows(batch, order_ids)
+        # A prior write may have completed before the invoice text changed.
+        old_messages = []
+        if "invoice_message_version" not in batch.sheet_plan:
+            old_messages = [row[28] for row in build_rows(batch, order_ids, legacy_invoice_text=True)[BILL]]
         ranges, expected = [], []
         for name, rows in data.items():
             if rows:
                 last = "AD" if name == BILL else "AC"
-                for rownum, row in zip(positions(batch.sheet_plan["targets"][name]), rows):
+                for index, (rownum, row) in enumerate(zip(positions(batch.sheet_plan["targets"][name]), rows)):
                     ranges.append(f"'{name}'!A{rownum}:{last}{rownum}")
-                    expected.append((row,name==BILL))
+                    old_message = old_messages[index] if name == BILL and old_messages else None
+                    expected.append((row, name == BILL, old_message))
         for hold in batch.sheet_plan.get("held",[]):
             for first,last,row in [("B","E",hold["identity"]),("X","Z",["직접입력",0,0]),("AC","AD",["",hold["note"]])]:
                 ranges.append(f"'{BILL}'!{first}{hold['row']}:{last}{hold['row']}")
-                expected.append((row,False))
+                expected.append((row, False, None))
         actual = self.values(ranges)
         if len(actual) != len(expected):
             raise DataError("저장된 행 수가 다릅니다. 완료로 처리하지 않았습니다.")
-        for read_rows, (row,preserve_payment) in zip(actual, expected):
+        for read_rows, (row, preserve_payment, old_message) in zip(actual, expected):
             if len(read_rows) != 1:
                 raise DataError("저장된 행 수가 다릅니다. 완료로 처리하지 않았습니다.")
             for i, value in enumerate(row):
                 if preserve_payment and i in (26,27):
                     continue
                 got = read_rows[0][i] if len(read_rows[0]) > i else None
+                if i == 28 and old_message is not None and got == old_message:
+                    continue
                 if value in (None, "") and got in (None, ""):
                     continue
                 if isinstance(value, (Decimal, int, float)):

@@ -309,7 +309,9 @@ class WorkflowTests(TestCase):
     def test_invoice_references_only_enrich_payable_orders_and_preserve_sheet_message(self):
         order = self.batch.orders[0]
         first, second, held_number = ["330000000000000000" + n for n in "123"]
-        order.update(reviewed=True, extra_hours="1", shop_orders=[first, second])
+        reason = "중국창고박스 7호 5개, OPP봉투 1000개 사용"
+        order["work"]["작업시간"] = "10"
+        order.update(reviewed=True, extra_hours="10", reason=reason, shop_orders=[first, second])
         held = dict(order, id="held", shop_orders=[held_number], billing_hold={"duplicate": True})
         self.batch.orders.append(held)
         self.batch.save(update_fields=["orders"])
@@ -327,8 +329,14 @@ class WorkflowTests(TestCase):
             {"label": "1688 오더넘버", "numbers": [second]},
         ])
         self.assertIn(f"소싱라이프 주문번호 20261119000000001 / 1688 오더넘버 {second}", invoice["message"])
-        self.assertIn("최종 청구금액(VAT 포함): 16,500원", invoice["message"])
-        self.assertTrue(build_rows(self.batch)[BILL][0][28].startswith(f"안녕하세요.\n\n주문번호 {first}, {second}"))
+        self.assertIn("청구시간 16시간", invoice["message"])
+        self.assertIn("최종 청구금액(VAT 포함): 264,000원", invoice["message"])
+        self.assertNotIn("별도 추가 청구시간", invoice["message"])
+        self.assertNotIn(reason, invoice["message"])
+        sheet_row = build_rows(self.batch)[BILL][0]
+        self.assertTrue(sheet_row[28].startswith(f"안녕하세요.\n\n주문번호 {first}, {second} 청구 내역을 안내드립니다."))
+        self.assertNotIn(reason, sheet_row[28])
+        self.assertIn(reason, sheet_row[29])
 
     def test_review_thumbnail_reads_only_the_matching_order_product(self):
         batch = self.batch
@@ -375,7 +383,7 @@ class WorkflowTests(TestCase):
         self.assertEqual(response.status_code, 200, response.content)
         invoice = response.json()["invoices"][0]
         self.assertEqual(invoice["manual_total"], "280500")
-        self.assertIn(f"\n1688 오더넘버 {invoice['shop_orders'][0]} 추가 비용 안내드립니다.\n", invoice["message"])
+        self.assertIn(f"\n1688 오더넘버 {invoice['shop_orders'][0]} 청구 내역을 안내드립니다.\n", invoice["message"])
         self.assertIn("할인: 9,900원", invoice["message"])
         self.batch.refresh_from_db()
         self.assertEqual(self.batch.orders[0]["work"]["작업시간"], "21.6")
@@ -491,8 +499,11 @@ class WorkflowTests(TestCase):
         data=r.json()
         self.assertEqual(data["summary"]["invoice_total"],"9250")
         self.assertEqual(len(data["invoices"]),1)
-        self.assertIn("최종 청구금액(VAT 포함): 9,250원",data["invoices"][0]["message"])
-        self.assertIn("별도 추가금액: 1,000원",data["invoices"][0]["message"])
+        message = data["invoices"][0]["message"]
+        self.assertIn("최종 청구금액(VAT 포함): 9,250원", message)
+        self.assertIn("청구시간 0.5시간", message)
+        for internal in ("별도 추가금액", "별도 추가 청구시간", "OPP 부자재"):
+            self.assertNotIn(internal, message)
 
     def test_time_preview_exposes_source_and_live_billing_hours_without_saving(self):
         self.batch.orders[0]["work"]["작업시간"] = "7"
@@ -616,9 +627,9 @@ class SheetSyncTests(SimpleTestCase):
             result.append([list(self.rows[rownum])])
         return result
 
-    def prepare(self):
+    def prepare(self, **kwargs):
         with patch.object(self.client,"metadata",return_value=self.meta),patch.object(self.client,"values",side_effect=self.values),patch("ledger.sheets.BILL_HEADER_HASH",fingerprint(["header"])):
-            return self.client.prepare(self.batch)
+            return self.client.prepare(self.batch, **kwargs)
 
     def test_existing_bl_updates_matching_row_and_only_appends_new_charge(self):
         other=list(self.rows[4]);other[1]="202611010001";self.rows[5]=other
@@ -694,6 +705,27 @@ class SheetSyncTests(SimpleTestCase):
             actual[0][0][25]=999
             with self.assertRaisesMessage(DataError,"검산"):
                 self.client.verify(self.batch)
+
+    def test_existing_sheet_plan_writes_clean_copy_and_can_verify_a_previous_write(self):
+        plan = self.prepare(legacy_invoice_text=True)
+        self.batch.sheet_plan = plan
+        with patch.object(self.client, "marker", return_value=None), \
+             patch.object(self.client, "prepare", return_value=plan) as prepare, \
+             patch.object(self.client, "call") as call, \
+             patch.object(self.client, "verify", return_value={"verified": True}):
+            self.client.save(self.batch)
+        prepare.assert_called_once_with(self.batch, legacy_invoice_text=True)
+        updates = [request["updateCells"] for request in call.call_args.kwargs["json"]["requests"] if "updateCells" in request]
+        invoice = next(update for update in updates if update["start"]["sheetId"] == 1 and update["start"]["columnIndex"] == 28)
+        message = invoice["rows"][0]["values"][0]["userEnteredValue"]["stringValue"]
+        self.assertEqual(message, invoice_message(self.order, RULES))
+        self.assertNotIn("OPP 비용", message)
+
+        written = build_rows(self.batch, plan["order_ids"], legacy_invoice_text=True)
+        self.assertIn("안내: OPP 비용", written[BILL][0][28])
+        with patch.object(self.client, "marker", return_value={"metadataId": 1}), \
+             patch.object(self.client, "values", return_value=[[row] for rows in written.values() for row in rows]):
+            self.assertTrue(self.client.verify(self.batch)["verified"])
 
     def test_pending_legacy_charge_is_held_at_zero_while_ready_orders_are_synced(self):
         self.order["reviewed"]=False
