@@ -155,6 +155,7 @@ class ExchangeRateTests(TestCase):
         batch.state = "saving"
         batch.save()
         current_sheet = sheets_with_rates([[MONTH, "210"]])
+        current_sheet.metadata = Mock(return_value={})
         current_sheet.marker = Mock(return_value=None)
         current_sheet.prepare = Mock()
         current_sheet.save = Mock()

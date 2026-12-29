@@ -4,7 +4,7 @@ const appRoot = document.body.dataset.appRoot || "";
 const money = (v) => `${Number(v || 0).toLocaleString("ko-KR", {maximumFractionDigits:0})}원`;
 const qty = (v) => Number(v || 0).toLocaleString("ko-KR", {maximumFractionDigits:3});
 const labels={queued:"조회 대기",fetching:"중판 조회 중",review:"추가 비용 결정",approved:"시트 자동 반영 대기",saving:"시트 자동 반영 중",saved:"시트 자동 반영 완료",error:"처리 확인 필요"};
-const state={batch:null,group:null,detailRequest:0,openingBatch:null,status:{},timer:null,order:null,previewTimer:null,previewVersion:0,mutating:false,lookingUp:false};
+const state={batch:null,group:null,detailRequest:0,historyRequest:0,openingBatch:null,timer:null,order:null,previewTimer:null,previewVersion:0,mutating:false,lookingUp:false};
 const activeStates=["queued","fetching","approved","saving"];
 const promptedExchangeMonths=new Set();
 let activeExchangeMonth=null;
@@ -64,6 +64,13 @@ function renderProgressToast(){
     }else{
       const steps=[...new Set(active.map(phase=>phase.label))].join(" · ");
       const allTotalsKnown=!group.missing.length&&batches.every(item=>item.total>0&&item.state!=="queued"&&!excludedBatch(item));
+      const collecting=allTotalsKnown?null:active.find(phase=>phase.percent!==undefined||phase.checking);
+      if(collecting){
+        const waiting=batches.filter(item=>item.state==="queued").length;
+        const detail=`BL ${collecting.bl} · ${collecting.detail}${waiting?` 대기 BL ${waiting}개.`:""}`;
+        lookupToast(true,collecting.title,detail,true,collecting.percent??"");
+        return;
+      }
       const total=allTotalsKnown?batches.reduce((sum,item)=>sum+item.total,0):0;
       const done=total?batches.reduce((sum,item)=>sum+Math.min(item.progress,item.total),0):0;
       const count=total&&done<total?`중판 주문 ${qty(done)} / ${qty(total)}건 · `:"";
@@ -103,17 +110,26 @@ function resolutionLabel(batch){
   if(batch.manual_resolution?.kind==="excluded")return "수동 확인 완료 · 청구 제외";
   return "";
 }
+function historyStatus(batch){
+  const pending=batch.summary?.held_pending??batch.summary?.held_count;
+  return resolutionLabel(batch)||(batch.review_complete&&batch.summary?.held_completed
+    ?`정산 확인 완료 · 수동 확인 ${batch.summary.held_completed}건`
+    :`${labels[batch.state]}${pending?` · 보류 ${pending}건`:""}`);
+}
 async function loadHistory(){
+  const request=++state.historyRequest;
   const {batches}=await api("/api/batches/");
+  if(request!==state.historyRequest)return;
   const list=$("#history-list");
+  const latest=new Map(state.group?.batches.map(batch=>[batch.id,batch]));
   const rows=batches.map(batch=>{
     const row=node("li"),button=node("button",undefined,"history-row");
-    const pending=batch.summary?.held_pending??batch.summary?.held_count;
-    const status=resolutionLabel(batch)||(batch.review_complete&&batch.summary?.held_completed?`정산 확인 완료 · 수동 확인 ${batch.summary.held_completed}건`:`${labels[batch.state]}${pending?` · 보류 ${pending}건`:""}`);
+    const status=node("span",historyStatus(latest.get(batch.id)||batch),"history-status");
+    status.id=`history-status-${batch.id}`;
     button.type="button";
     button.disabled=state.mutating;
     button.onclick=()=>loadBatch(batch.id,{leaveGroup:true,focusBl:batch.bl});
-    button.append(node("span",batch.bl,"history-bl"),node("span",status,"history-status"));
+    button.append(node("span",batch.bl,"history-bl"),status);
     row.append(button);
     return row;
   });
@@ -229,6 +245,11 @@ function renderGroup(){
   next.onclick=()=>{if(nextBatch)loadBatch(nextBatch.id,{focusBl:nextBatch.bl});};
   rows.replaceChildren();
   for(const b of group.batches){
+    const history=$("#history-status-"+b.id);
+    if(history){
+      const status=historyStatus(b);
+      if(history.textContent!==status)history.textContent=status;
+    }
     const row=node("tr"),bl=node("th"),button=node("button",b.bl,"text-button"),status=node("td"),amount=node("td");
     bl.scope="row";button.type="button";button.dataset.batchId=b.id;button.disabled=state.mutating;
     button.setAttribute("aria-label",`BL ${b.bl} 정산 내역 보기`);
@@ -549,7 +570,7 @@ async function action(name,data={}){
       state.group.batches=state.group.batches.map(batch=>batch.id===state.batch.id?state.batch:batch);
       if(name==="resolve_manually"||name==="reopen_manually")await refreshGroup(state.group).catch(()=>{});
     }
-    render();schedule();await loadHistory().catch(()=>{});
+    render();schedule();loadHistory().catch(()=>{});
   }
   finally{state.mutating=false;lookupToast(false);render();renderGroup();}
 }
@@ -573,7 +594,7 @@ $("#lookup-form").onsubmit=async e=>{
       const result=await api("/api/bulk-lookups/",{bls});
       openGroup(bls,result);help.textContent="";
     }
-    await loadHistory();
+    loadHistory().catch(()=>{});
   }catch(e){lookupToast(false);help.textContent=e.message;}
   finally{state.lookingUp=false;busy(button,false);if(state.batch)render();if(state.group||!state.batch)renderProgressToast();schedule();promptForExchange();}
 };
@@ -639,8 +660,10 @@ $("#manual-reopen-button").onclick=async()=>{
   catch(e){notice(e.message,"#save-error");}
 };
 (async()=>{
+  loadHistory().catch(e=>{
+    if(!$("#history-list").children.length)$("#history-list").append(node("li",e.message,"history-empty muted"));
+  });
   try{
-    state.status=await api("/api/status/");await loadHistory();
     const query=new URL(location.href).searchParams,bls=query.getAll("bl"),id=query.get("batch");
     if(bls.length){
       const result=await api(groupUrl(bls));

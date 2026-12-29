@@ -54,10 +54,11 @@ def validate_bl(value):
 
 
 def exchange_month(batch):
-    month = settlement_month(batch.bl, batch.source)
     if (not batch.manual_resolution and batch.state in ("review", "error") and batch.orders
-            and batch.collected_at and month and batch.error == str(MissingExchangeRate(month))):
-        return month
+            and batch.collected_at and batch.error):
+        month = settlement_month(batch.bl, batch.source)
+        if month and batch.error == str(MissingExchangeRate(month)):
+            return month
     return None
 
 
@@ -188,7 +189,7 @@ def reports(request):
 @require_http_methods(["GET", "POST"])
 def batches(request):
     if request.method == "GET":
-        history = Batch.objects.exclude(hidden_from_history=True, state="error")
+        history = Batch.objects.exclude(hidden_from_history=True, state="error").defer("source")
         return JsonResponse({"batches": [serialized(b) for b in history[:100]]})
     try:
         data = payload(request)
@@ -240,7 +241,7 @@ def bulk_lookups(request):
                 if created:
                     Audit.objects.create(batch=batch, actor=actor, action="여러 BL 조회 요청")
     else:
-        by_bl = Batch.objects.in_bulk(unique, field_name="bl")
+        by_bl = Batch.objects.defer("source").in_bulk(unique, field_name="bl")
     batches = [by_bl[bl] for bl in unique if bl in by_bl]
     results = [serialized(batch) for batch in batches]
     order_bl = {}

@@ -69,6 +69,14 @@ class ReportCalculationTests(SimpleTestCase):
         self.assertEqual(r["totals"]["cost_missing"], 1)
         self.assertTrue(r["rows"][0]["differences"])
 
+    def test_sheet_charge_above_the_confirmed_charge_is_reported_as_a_difference(self):
+        s = legacy_source([], [], [], [], [["2026-11", BL]], [[12000, "미결제"]])
+        r = build_report(s, [batch()])
+
+        self.assertEqual(r["rows"][0]["sheet_difference"], "-12000")
+        self.assertEqual(r["rows"][0]["sheet_check"], "확인 필요")
+        self.assertEqual(r["totals"]["unpaid"], "12000")
+
     def test_random_bl_report_uses_source_or_sheet_month_instead_of_its_digits(self):
         b = batch()
         b.bl = b.source["bl"] = "168812219101"

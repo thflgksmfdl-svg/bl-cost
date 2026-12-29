@@ -81,11 +81,12 @@ def process(batch):
         queue_reports()
     else:
         client = Sheets()
-        if not client.marker(batch):
+        metadata = client.metadata()
+        if not client.marker(batch, metadata):
             if client.rules(batch.rules["month"])["version"] != batch.rules["version"]:
                 raise ReviewRequired("시트의 청구규칙이 바뀌었습니다. ‘청구규칙 다시 적용’을 눌러 주세요. 중판을 다시 조회할 필요는 없습니다.")
             if not batch.sheet_plan or "held" not in batch.sheet_plan:
-                batch.sheet_plan = client.prepare(batch)
+                batch.sheet_plan = client.prepare(batch, metadata=metadata)
                 updates = {"sheet_plan": batch.sheet_plan}
                 if billing_holds := batch.sheet_plan.get("billing_holds"):
                     batch.orders = [dict(order, billing_hold=billing_holds[order["id"]]) if order["id"] in billing_holds else order for order in batch.orders]

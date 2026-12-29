@@ -189,6 +189,18 @@ test('a failed BL does not dismiss the rabbit while another BL is processing',()
   assert.match(r.element('#lookup-toast p').textContent,/확인이 필요한 BL 2개/);
 });
 
+test('a BL already fetching shows its progress while the other BLs wait',()=>{
+  const r=setup(null);
+  r.run(`state.group={bls:["202612030048","202612030050"],batches:[
+    {id:"working",bl:"202612030048",state:"fetching",total:390,progress:150},
+    {id:"waiting",bl:"202612030050",state:"queued",total:0,progress:0},
+  ],missing:[]}; renderGroup()`);
+  assert.match(r.element('#lookup-toast p').textContent,/BL 202612030048.*150 \/ 390건.*대기 BL 1개/);
+  assert.equal(r.element('#lookup-toast-percent').textContent,'38%');
+  assert.equal(r.element('#history-status-working').textContent,'중판 조회 중');
+  assert.equal(r.element('#history-status-waiting').textContent,'조회 대기');
+});
+
 test('security failures show the server recovery message instead of a response parsing error',async()=>{
   const r=setup(saved());
   r.run(`fetch=async()=>({ok:false,status:403,redirected:false,json:async()=>({error:"보안 확인에 실패해 요청을 처리하지 못했습니다. 입력한 내용을 보관한 뒤 화면을 새로고침하고 다시 시도해 주세요."})})`);

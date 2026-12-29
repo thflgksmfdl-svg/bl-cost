@@ -5,7 +5,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlencode
 
+from django.db import connection
 from django.test import SimpleTestCase, TestCase
+from django.test.utils import CaptureQueriesContext
 
 from .domain import DataError, assemble, calculate, fingerprint, hold_duplicate, invoice_message, review_issues, summarize
 from .management.commands.runworker import process
@@ -99,6 +101,17 @@ class BulkLookupsTests(TestCase):
 
     def get(self, bls):
         return self.client.get(URL + "?" + urlencode({"bl": bls}, doseq=True))
+
+    def test_status_reads_do_not_load_partial_collection_snapshots(self):
+        bl = "168830704295"
+        Batch.objects.create(bl=bl, state="fetching", progress=10, total=20, source=example(bl))
+        with CaptureQueriesContext(connection) as queries:
+            group = self.get([bl]).json()
+            history = self.client.get("/bl-cost/api/batches/").json()
+        self.assertEqual(group["batches"][0]["progress"], 10)
+        self.assertEqual(history["batches"][0]["total"], 20)
+        self.assertEqual(len(queries), 2)
+        self.assertTrue(all('"ledger_batch"."source"' not in query["sql"] for query in queries))
 
     def test_single_bl_keeps_the_original_route_and_is_reused_by_the_bulk_route(self):
         regular = self.client.post("/bl-cost/api/batches/", json.dumps({"bl": FIRST}), content_type="application/json")

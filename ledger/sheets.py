@@ -316,12 +316,16 @@ class Sheets:
         return next((m for m in data.get("developerMetadata", [])
                      if m.get("metadataKey") == "blcost_batch" and m.get("metadataValue") == key), None)
 
-    def prepare(self, batch, *, legacy_invoice_text=False):
-        meta = self.metadata()
+    def prepare(self, batch, *, legacy_invoice_text=False, metadata=None):
+        meta = self.metadata() if metadata is None else metadata
         props = {s["properties"]["title"]: s["properties"] for s in meta["sheets"]}
         if BILL not in props:
             raise DataError(f"필요한 시트가 없습니다: {BILL}")
-        columns, headers = self.values([f"'{BILL}'!B4:E{min(14955,props[BILL]['gridProperties']['rowCount'])}", f"'{BILL}'!A3:AD3"])
+        create_approval = APPROVAL not in props
+        ranges = [f"'{BILL}'!B4:E{min(14955,props[BILL]['gridProperties']['rowCount'])}", f"'{BILL}'!A3:AD3"]
+        if not create_approval:
+            ranges.extend([f"'{APPROVAL}'!A:A", f"'{APPROVAL}'!A1:AC1"])
+        columns, headers, *approval_values = self.values(ranges)
         if not headers or fingerprint(headers[0]) != BILL_HEADER_HASH:
             raise DataError("청구 입력의 열 구조가 변경되었습니다. 저장을 중단했습니다.")
         bulk = getattr(batch, "bulk_lookup", False)
@@ -377,14 +381,13 @@ class Sheets:
             if previous or (len(row)>29 and str(row[29]).startswith("시스템: 추가 비용 검토 대기")):
                 clear_ids.append(oid)
         starts = {BILL: max((i+5 for i,r in enumerate(columns) if any(v not in (None, "") for v in r)),default=4)}
-        create_approval = APPROVAL not in props
         if create_approval:
             used = {p["sheetId"] for p in props.values()}
             approval_id = next(i for i in range(1619030188,1619030288) if i not in used)
             props[APPROVAL] = {"sheetId": approval_id, "gridProperties": {"rowCount": 1000}}
             starts[APPROVAL] = 2
         else:
-            keys, headers = self.values([f"'{APPROVAL}'!A:A", f"'{APPROVAL}'!A1:AC1"])
+            keys, headers = approval_values
             if not headers or headers[0] != APPROVAL_HEADERS:
                 raise DataError("시스템 승인기준 탭의 열 구조를 확인해 주세요.")
             starts[APPROVAL] = max(2,len(keys)+1)
@@ -415,9 +418,10 @@ class Sheets:
         return plan
 
     def save(self, batch):
-        if self.marker(batch):
+        metadata = self.metadata()
+        if self.marker(batch, metadata):
             return self.verify(batch)
-        plan = self.prepare(batch, legacy_invoice_text="invoice_message_version" not in batch.sheet_plan)
+        plan = self.prepare(batch, legacy_invoice_text="invoice_message_version" not in batch.sheet_plan, metadata=metadata)
         if plan != batch.sheet_plan:
             raise ReviewRequired("반영 요청 이후 시트 내용이나 행 위치가 바뀌었습니다. 최신 금액을 확인하고 다시 반영해 주세요.")
         if plan["empty"]:

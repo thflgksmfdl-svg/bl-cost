@@ -11,7 +11,7 @@ from django.templatetags.static import static
 from .domain import DataError, ReviewRequired, assemble, calculate, decimal, first_work, packaging, summarize, review_issues, source_fingerprint, invoice_message, fingerprint
 from .jungpan import Jungpan, parse_child, parse_parent, parse_products, tracking_url
 from .models import Batch
-from .sheets import Sheets, build_rows, cell, formula_rows, Formula, BILL, APPROVAL
+from .sheets import Sheets, build_rows, cell, formula_rows, Formula, BILL, APPROVAL, APPROVAL_HEADERS
 
 RULES = {"month": "2026-11", "version": "test", "exchange": "203.7", "hourly": "15000", "vat": "0.1",
          "free_boxes": "10", "box_cny": "8", "free_hours": [["0", ".5", ".5"], ["100", "1", "1.5"],
@@ -601,7 +601,7 @@ class WorkflowTests(TestCase):
 class SheetRecoveryTests(SimpleTestCase):
     def test_saved_marker_prevents_second_write(self):
         client = object.__new__(Sheets)
-        with patch.object(client, "marker", return_value={"metadataId": 7}), patch.object(client, "verify", return_value={"verified": True}) as verify, patch.object(client, "call") as call:
+        with patch.object(client, "metadata", return_value={}), patch.object(client, "marker", return_value={"metadataId": 7}), patch.object(client, "verify", return_value={"verified": True}) as verify, patch.object(client, "call") as call:
             batch = SimpleNamespace(id="test")
             self.assertEqual(client.save(batch), {"verified": True})
             call.assert_not_called()
@@ -618,10 +618,12 @@ class SheetSyncTests(SimpleTestCase):
         old=build_rows(self.batch)[BILL][0]
         self.rows={4:old}
         self.meta={"sheets":[{"properties":{"title":BILL,"sheetId":1,"gridProperties":{"rowCount":100}}}]}
+        self.client.metadata=MagicMock(return_value=self.meta)
 
     def values(self,ranges,**kwargs):
-        if ranges[-1].endswith("A3:AD3"):
-            return [[self.rows.get(i,[])[1:5] for i in range(4,max(self.rows,default=3)+1)], [["header"]]]
+        if ranges[1:2] == [f"'{BILL}'!A3:AD3"]:
+            data = [[self.rows.get(i,[])[1:5] for i in range(4,max(self.rows,default=3)+1)], [["header"]]]
+            return [*data, [["key"]], [APPROVAL_HEADERS]] if len(ranges) == 4 else data
         result=[]
         for r in ranges:
             rownum=int(re.search(r"!A(\d+)",r)[1])
@@ -629,8 +631,25 @@ class SheetSyncTests(SimpleTestCase):
         return result
 
     def prepare(self, **kwargs):
-        with patch.object(self.client,"metadata",return_value=self.meta),patch.object(self.client,"values",side_effect=self.values),patch("ledger.sheets.BILL_HEADER_HASH",fingerprint(["header"])):
+        with patch.object(self.client,"values",side_effect=self.values),patch("ledger.sheets.BILL_HEADER_HASH",fingerprint(["header"])):
             return self.client.prepare(self.batch, **kwargs)
+
+    def test_save_rechecks_both_tabs_in_one_range_request_before_writing(self):
+        self.meta["sheets"].append({"properties":{"title":APPROVAL,"sheetId":2,"gridProperties":{"rowCount":100}}})
+        self.batch.sheet_plan = self.prepare()
+        self.client.metadata.reset_mock()
+        with (
+            patch.object(self.client, "values", side_effect=self.values) as values,
+            patch.object(self.client, "call") as call,
+            patch.object(self.client, "verify", return_value={"verified": True}),
+            patch("ledger.sheets.BILL_HEADER_HASH", fingerprint(["header"])),
+        ):
+            self.assertTrue(self.client.save(self.batch)["verified"])
+        self.client.metadata.assert_called_once()
+        self.assertEqual(values.call_args_list[0].args[0], [
+            f"'{BILL}'!B4:E100", f"'{BILL}'!A3:AD3", f"'{APPROVAL}'!A:A", f"'{APPROVAL}'!A1:AC1",
+        ])
+        call.assert_called_once()
 
     def test_existing_bl_updates_matching_row_and_only_appends_new_charge(self):
         other=list(self.rows[4]);other[1]="202611010001";self.rows[5]=other
@@ -715,7 +734,7 @@ class SheetSyncTests(SimpleTestCase):
              patch.object(self.client, "call") as call, \
              patch.object(self.client, "verify", return_value={"verified": True}):
             self.client.save(self.batch)
-        prepare.assert_called_once_with(self.batch, legacy_invoice_text=True)
+        prepare.assert_called_once_with(self.batch, legacy_invoice_text=True, metadata=self.meta)
         updates = [request["updateCells"] for request in call.call_args.kwargs["json"]["requests"] if "updateCells" in request]
         invoice = next(update for update in updates if update["start"]["sheetId"] == 1 and update["start"]["columnIndex"] == 28)
         message = invoice["rows"][0]["values"][0]["userEnteredValue"]["stringValue"]

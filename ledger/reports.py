@@ -154,8 +154,9 @@ def build_report(source, batches, previous=None):
             row.update(invoice_count=bill["count"], invoice_total=bill["total"])
         row.update({k: bill[k] for k in ("paid", "unpaid", "unknown", "held")})
         row["sheet_total"] = bill["total"]
-        row["sheet_difference"] = str(decimal(row["invoice_total"]) - decimal(bill["total"]))
-        row["sheet_check"] = "일치" if not decimal(row["sheet_difference"]) and row["invoice_count"] == bill["count"] else "확인 필요"
+        difference = decimal(row["invoice_total"]) - decimal(bill["total"])
+        row["sheet_difference"] = str(difference)
+        row["sheet_check"] = "일치" if difference == 0 and row["invoice_count"] == bill["count"] else "확인 필요"
         if row["sheet_check"] != "일치":
             row["differences"].append("확정 청구와 시트 청구 건수·금액 차이")
         row["month"] = row.get("month") or settlement_month(bl) or bill.get("month") or UNKNOWN_MONTH
